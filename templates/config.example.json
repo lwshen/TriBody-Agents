@@ -40,6 +40,7 @@
     }
   },
   "routing": {
+    "hub_fallback_role": "advisor",
     "hub_thin_threshold_pct": 30.0,
     "executor_recovery_threshold_pct": 20.0,
     "advisor_breaker_threshold_pct": 30.0,
@@ -56,6 +57,14 @@
     }
   },
   "collectors": {
+    "quotas": {
+      "enabled": false,
+      "interval_seconds": 300,
+      "codex": true,
+      "antigravity": true,
+      "antigravity_group": "Gemini Models",
+      "claude": true
+    },
     "codex_sessions": {
       "enabled": false,
       "active_window_seconds": 600,
@@ -63,6 +72,7 @@
     }
   },
   "advisor_gates": {
+    "budget_enabled": true,
     "window_seconds": 18000,
     "normal_limit": 3,
     "unknown_quota_limit": 2,

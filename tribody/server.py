@@ -17,6 +17,7 @@ from .config import _configure_console_utf8, load_config, repo_root, resolve_dat
 from .demo import build_demo_snapshot, build_demo_tokens
 from .orbit import project_orbit
 from .routing import evaluate_routing, reserve_advisor_gate
+from .quota_collectors import QuotaCollector
 from .store import TriBodyStore, utc_now
 
 
@@ -67,6 +68,7 @@ class TriBodyApp:
         self.data_dir = data_dir
         self.store = TriBodyStore(data_dir)
         self.inbox = InboxCollector(self.store)
+        self.quota_collector = QuotaCollector(self.store)
         self.web_dir = repo_root() / "web"
         self.assets_dir = repo_root() / "assets"
         self.demo_mode = demo_mode
@@ -81,6 +83,7 @@ class TriBodyApp:
             snap = build_demo_snapshot(config, lang=lang)
         else:
             self.inbox.poll()
+            self.quota_collector.refresh_claude()
             collect_local_sessions_metadata(self.store)
             quotas = self.store.get_quotas()
             gates = self.store.get_gates(limit=100)
@@ -381,6 +384,7 @@ def run_server(
         read_only_lan=read_only_lan,
     )
     server = ThreadingHTTPServer((host, port), make_handler(app))
+    app.quota_collector.start()
     mode_tag = "DEMO" if demo_mode else "LIVE"
     lan_note = " · LAN READ-ONLY" if (host in ("0.0.0.0", "::") and read_only_lan) else (" · LAN" if host in ("0.0.0.0", "::") else "")
     print(f"TriBody Cockpit [{mode_tag}{lan_note}] listening on http://{host}:{port}")
@@ -396,4 +400,5 @@ def run_server(
     except KeyboardInterrupt:
         print("\nShutting down TriBody Cockpit.")
     finally:
+        app.quota_collector.stop()
         server.server_close()

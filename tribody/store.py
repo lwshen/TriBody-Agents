@@ -117,6 +117,20 @@ class TriBodyStore:
                     "source": "unconfigured",
                     "synced_at": None,
                 }
+            stale_after = self.get_config().get('routing', {}).get('quota_stale_after_seconds', 21600)
+            for role, entry in out.items():
+                if not str(entry.get('source', '')).startswith('auto:'):
+                    continue
+                try:
+                    observed = dt.datetime.fromisoformat(entry['synced_at'].replace('Z', '+00:00'))
+                    age = (dt.datetime.now(dt.timezone.utc) - observed).total_seconds()
+                    reset = entry.get('resets_at')
+                    expired = reset and dt.datetime.fromisoformat(reset.replace('Z', '+00:00')) <= dt.datetime.now(dt.timezone.utc)
+                    stale = age > stale_after or age < -60 or bool(expired)
+                except (KeyError, ValueError, TypeError):
+                    stale = True
+                if stale:
+                    out[role] = {**entry, 'last_known_remaining_pct': entry.get('last_known_remaining_pct', entry.get('remaining_pct')), 'remaining_pct': None, 'stale': True}
             return out
 
     def set_quota(
@@ -128,13 +142,17 @@ class TriBodyStore:
         source: str = "manual",
         eta_minutes: int | None = None,
         resets_at: str | None = None,
+        observed_at: str | None = None,
+        windows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if role not in ROLE_IDS:
             raise ValueError(f"role must be one of {ROLE_IDS}")
         if remaining_pct is not None and not (0.0 <= float(remaining_pct) <= 100.0):
             raise ValueError("remaining_pct must be between 0 and 100")
         with _LOCK:
-            data = self.get_quotas()
+            data = _read_json(self.quotas_path, {})
+            if not isinstance(data, dict):
+                data = {}
             if eta_minutes is None and remaining_pct is not None and burn_rate_pct_per_h and burn_rate_pct_per_h > 0:
                 eta_minutes = int(round((float(remaining_pct) / float(burn_rate_pct_per_h)) * 60))
             data[role] = {
@@ -144,7 +162,8 @@ class TriBodyStore:
                 "resets_at": resets_at or None,
                 "window_label": window_label,
                 "source": source,
-                "synced_at": utc_now(),
+                "synced_at": observed_at or utc_now(),
+                "windows": windows or [],
             }
             _atomic_write_json(self.quotas_path, data)
             return data[role]
