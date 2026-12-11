@@ -20,7 +20,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from tribody.collectors import InboxCollector, collect_local_sessions_metadata
-from tribody.config import load_config
+from tribody.config import load_config, save_config
 from tribody.demo import build_demo_snapshot, build_demo_tokens
 from tribody.executor import dispatch_to_executor
 from tribody.orbit import project_orbit
@@ -97,6 +97,34 @@ class TriBodyCoreTests(unittest.TestCase):
         tokens = build_demo_tokens(14)
         self.assertEqual(len(tokens["series"]), 14)
         self.assertAlmostEqual(sum(tokens["shares"].values()), 1.0, places=5)
+
+    def test_unlimited_advisor_preserves_gate_validation_and_ledger(self) -> None:
+        self.config["advisor_gates"]["budget_enabled"] = False
+        save_config(self.data_dir, self.config)
+        for pct in (None, 0.0, 85.0):
+            if pct is not None:
+                self.store.set_quota("advisor", remaining_pct=pct)
+            for i in range(5):
+                result = reserve_advisor_gate(self.store, f"unlimited-{pct}-{i}", "major_plan_fork")
+                self.assertTrue(result["allowed"])
+                self.assertTrue(result["budget"]["unlimited"])
+                self.assertIsNone(result["budget"]["remaining"])
+                self.assertFalse(result["override"])
+        self.assertEqual(result["budget"]["used"], 15)
+        self.assertEqual(reserve_advisor_gate(self.store, "unlimited-85.0-4", "major_plan_fork")["code"], "duplicate_event_id")
+        self.assertEqual(reserve_advisor_gate(self.store, "invalid", "routine_coding")["code"], "invalid_gate")
+        routing = evaluate_routing({}, [], self.config)
+        self.assertIn("不设本地次数上限", routing["summary_zh"])
+        self.assertNotIn("None", routing["summary_zh"])
+
+    def test_executor_hub_fallback_respects_executor_recovery(self) -> None:
+        self.config["routing"]["hub_fallback_role"] = "executor"
+        quotas = {"hub": {"remaining_pct": 10}, "executor": {"remaining_pct": 70}}
+        result = evaluate_routing(quotas, [], self.config)
+        self.assertEqual(result["recommended_hub"], "executor")
+        self.assertEqual(result["tier"], "executor_thin_hub")
+        quotas["executor"]["remaining_pct"] = 10
+        self.assertEqual(evaluate_routing(quotas, [], self.config)["tier"], "executor_recovery")
 
     def test_zero_permission_inbox_collector(self) -> None:
         inbox = InboxCollector(self.store)

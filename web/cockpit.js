@@ -117,6 +117,11 @@
       const eta = typeof n.eta_minutes === 'number' ? (n.eta_minutes >= 60 ? `${(n.eta_minutes / 60).toFixed(1)}h` : `${n.eta_minutes}m`) : '—';
       const resetTxt = formatCountdown(n.resets_at);
       const pKey = { normal: 'pressureNormal', warning: 'pressureWarning', critical: 'pressureCritical' }[n.pressure] || 'pressureUnknown';
+      const quota = state?.quotas?.[n.id] || {};
+      const automatic = String(quota.source || '').startsWith('auto:');
+      const waiting = !state?.is_demo && state?.config?.collectors?.quotas?.enabled && !quota.synced_at;
+      const quotaNote = quota.stale ? (lang === 'zh' ? '数据已过期' : 'Stale data') : automatic ? `${lang === 'zh' ? '自动更新' : 'Auto updated'} · ${formatAgo(quota.synced_at)}` : waiting ? (lang === 'zh' ? (n.id === 'advisor' ? '等待 Claude 会话更新' : '等待自动采集') : 'Waiting for quota update') : '';
+      const windowDetails = (quota.windows || []).map(w => `${w.window_label}: ${w.remaining_pct}%`).join(' · ');
       return `
         <article class="quota-card" style="--card-accent:${esc(n.color)}">
           <div class="quota-head">
@@ -139,7 +144,7 @@
             </div>
           </div>
           <div class="quota-foot">
-            <span>${esc(n.window || '—')}</span>
+            <span title="${esc(windowDetails)}">${esc(n.window || '—')}${quotaNote ? ` · ${esc(quotaNote)}` : ''}</span>
             ${ro ? '' : `<button type="button" class="ghost" style="padding:3px 7px" data-edit-quota="${esc(n.id)}">${t('calibrateBtn')}</button>`}
           </div>
         </article>
@@ -367,7 +372,7 @@
       : `<li class="empty-note">${t('dispatchesEmpty')}</li>`;
 
     const budget = state?.routing?.gate_budget || { remaining: 0, limit: 3 };
-    $('gatesBudget').textContent = `${t('gatesBudget')}: ${budget.remaining}/${budget.limit}`;
+    $('gatesBudget').textContent = `${t('gatesBudget')}: ${budget.unlimited ? '∞' : `${budget.remaining}/${budget.limit}`}`;
     const gates = state?.gates || [];
     $('gatesFeed').innerHTML = gates.length
       ? gates.slice(0, 8).map(g => `

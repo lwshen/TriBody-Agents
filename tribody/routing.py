@@ -41,7 +41,11 @@ def evaluate_gate_budget(
     advisor_q = quotas.get("advisor", {})
     advisor_pct = _valid_pct(advisor_q.get("remaining_pct"))
 
-    if advisor_pct is None:
+    unlimited = gate_cfg.get("budget_enabled", True) is False
+    if unlimited:
+        limit = None
+        mode = "unlimited"
+    elif advisor_pct is None:
         limit = int(gate_cfg.get("unknown_quota_limit", 2))
         mode = "unknown_quota"
     elif advisor_pct < breaker_pct:
@@ -58,8 +62,9 @@ def evaluate_gate_budget(
             recent.append(row)
 
     used = len(recent)
-    remaining = max(0, limit - used)
+    remaining = None if unlimited else max(0, limit - used)
     return {
+        "unlimited": unlimited,
         "limit": limit,
         "used": used,
         "remaining": remaining,
@@ -98,7 +103,7 @@ def reserve_advisor_gate(
         return {"allowed": False, "code": "duplicate_event_id", "event_id": event_id}
 
     budget = evaluate_gate_budget(store.get_quotas(), existing, config)
-    if budget["remaining"] <= 0 and not override:
+    if not budget["unlimited"] and budget["remaining"] <= 0 and not override:
         return {
             "allowed": False,
             "code": "budget_exhausted" if budget["mode"] != "circuit_breaker" else "advisor_circuit_breaker",
@@ -173,6 +178,11 @@ def evaluate_routing(
         recommended_hub = "hub"
         summary_en = f"Recommended Hub: {hub_name} · Standard 3-track routing: delegate heavy builds & verification to {exec_name}."
         summary_zh = f"推荐中枢：{hub_name} · 常规三轨路由：重型开发、数据处理与验收派给 {exec_name}。"
+    elif hub_pct is not None and hub_pct < hub_thin and r_cfg.get("hub_fallback_role") == "executor":
+        tier = "executor_thin_hub"
+        recommended_hub = "executor"
+        summary_en = f"Recommended Hub: {exec_name} (thin) · {hub_name} <{hub_thin:.0f}%: coordinate in a separate session; both roles share Executor quota."
+        summary_zh = f"推荐中枢：{exec_name}（轻量模式）· {hub_name} <{hub_thin:.0f}%：另开会话拆单验收，中枢与执行共用执行器额度。"
     elif hub_pct is not None and hub_pct < hub_thin and (adv_pct is None or adv_pct >= adv_brk):
         tier = "advisor_thin_hub"
         recommended_hub = "advisor"
@@ -205,6 +215,9 @@ def evaluate_routing(
 
     gate_en = f"Advisor gates left: {budget['remaining']}/{budget['limit']} ({budget['window_hours']:g}h)."
     gate_zh = f"顾问自动关口余 {budget['remaining']}/{budget['limit']} 次（{budget['window_hours']:g}h）。"
+    if budget["unlimited"]:
+        gate_en = "Advisor gates: no local call cap; provider quota still applies."
+        gate_zh = "顾问关口不设本地次数上限，仍受服务商实际额度约束。"
 
     return {
         "tier": tier,
