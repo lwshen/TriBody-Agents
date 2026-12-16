@@ -107,14 +107,27 @@ class TriBodyStore:
 
     def quota_snapshot(self, config: dict) -> tuple[dict, dict]:
         from .antigravity import usage_snapshot
-        return usage_snapshot(self.data_dir, config, self._manual_quotas())
+        return usage_snapshot(self.data_dir, config, self._ledger_quotas(config))
 
-    def _manual_quotas(self) -> dict[str, Any]:
+    def _ledger_quotas(self, config) -> dict[str, Any]:
+        from .telemetry import NATIVE, sources
+        selected = sources(config)
         with _LOCK:
             raw = _read_json(self.quotas_path, {})
+            readings = _read_json(self.data_dir / 'native-quotas.json', {})
             out: dict[str, Any] = {}
             for role in ROLE_IDS:
                 entry = raw.get(role) if isinstance(raw, dict) else None
+                expected = NATIVE.get(selected[role])
+                if expected:
+                    reading = readings.get(role) if isinstance(readings, dict) else None
+                    if isinstance(reading, dict) and reading.get('source') == expected:
+                        entry = reading
+                    elif not isinstance(entry, dict) or entry.get('source') != expected:
+                        entry = None
+                elif isinstance(entry, dict) and str(entry.get('source', '')).startswith('auto:'):
+                    # Ignore old automatic entries in the manual ledger after opt-out.
+                    entry = None
                 out[role] = entry if isinstance(entry, dict) else {
                     "remaining_pct": None,
                     "burn_rate_pct_per_h": None,
@@ -124,7 +137,7 @@ class TriBodyStore:
                     "source": "unconfigured",
                     "synced_at": None,
                 }
-            stale_after = self.get_config().get('routing', {}).get('quota_stale_after_seconds', 21600)
+            stale_after = config.get('routing', {}).get('quota_stale_after_seconds', 21600)
             for role, entry in out.items():
                 if not str(entry.get('source', '')).startswith('auto:'):
                     continue
@@ -134,7 +147,7 @@ class TriBodyStore:
                     reset = entry.get('resets_at')
                     expired = reset and dt.datetime.fromisoformat(reset.replace('Z', '+00:00')) <= dt.datetime.now(dt.timezone.utc)
                     stale = age > stale_after or age < -60 or bool(expired)
-                except (KeyError, ValueError, TypeError):
+                except (KeyError, ValueError, TypeError, AttributeError):
                     stale = True
                 if stale:
                     out[role] = {**entry, 'last_known_remaining_pct': entry.get('last_known_remaining_pct', entry.get('remaining_pct')), 'remaining_pct': None, 'stale': True}
@@ -151,6 +164,7 @@ class TriBodyStore:
         resets_at: str | None = None,
         observed_at: str | None = None,
         windows: list[dict[str, Any]] | None = None,
+        *, collected: bool = False,
     ) -> dict[str, Any]:
         if role not in ROLE_IDS:
             raise ValueError(f"role must be one of {ROLE_IDS}")
@@ -158,7 +172,8 @@ class TriBodyStore:
             raise ValueError("remaining_pct must be between 0 and 100")
         with _LOCK:
             # Exclude live overlays and derived stale flags from the persisted ledger.
-            data = _read_json(self.quotas_path, {})
+            path = self.data_dir / "native-quotas.json" if collected else self.quotas_path
+            data = _read_json(path, {})
             if not isinstance(data, dict):
                 data = {}
             if eta_minutes is None and remaining_pct is not None and burn_rate_pct_per_h and burn_rate_pct_per_h > 0:
@@ -173,7 +188,7 @@ class TriBodyStore:
                 "synced_at": observed_at or utc_now(),
                 "windows": windows or [],
             }
-            _atomic_write_json(self.quotas_path, data)
+            _atomic_write_json(path, data)
             return data[role]
 
     def get_tasks(self) -> list[dict[str, Any]]:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from .collectors import collect_local_sessions_metadata
@@ -15,6 +17,8 @@ from .config import (
 )
 from .probe import probe_environment, recommend_executor_profile
 from .quota_collectors import QuotaCollector, save_claude_snapshot
+from .task_activity import ActivityObserver
+from .telemetry import sources
 from .executor import dispatch_to_executor
 from .routing import evaluate_routing, reserve_advisor_gate
 from .server import run_server
@@ -63,6 +67,52 @@ def _configure(args: argparse.Namespace) -> int:
     return 0
 
 
+def workflow_request(args, port: int) -> int:
+    """Use the local server as the sole writer, even for CLI submissions."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        if args.action == "submit":
+            path = "/api/workflows"
+            body = dict(project=args.project, title=args.title, brief=args.prompt_file.read_text(encoding="utf-8"),
+                        mode=args.mode, request_id=args.request_id or uuid.uuid4().hex)
+        elif args.action in ("pause", "resume"):
+            path = "/api/workflows/control"
+            body = dict(task_id=args.task_id, action=args.action, guidance=args.guidance, revision=args.revision)
+        elif args.action == "report":
+            path = "/api/workflows/control"
+            body = dict(task_id=args.task_id, action="report", revision=args.revision, guidance=args.guidance,
+                        outcome=args.outcome, artifact=args.artifact)
+        elif args.action == "wait-owner":
+            path = "/api/workflows/control"
+            body = dict(task_id=args.task_id, action="claim-owner", run_id=args.run_id, revision=args.revision)
+            deadline = time.monotonic() + args.timeout
+        else:
+            connection.request("GET", "/api/state")
+            snapshot = json.loads(connection.getresponse().read())
+            rows = [r for r in snapshot["tasks"] if r.get("workflow")
+                    and (not args.task_id or r["task_id"] == args.task_id)]
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return int(bool(args.task_id and not rows))
+        while True:
+            connection.request("POST", path, json.dumps(body).encode(),
+                               {"Content-Type": "application/json", "X-TriBody-Workflow": "1"})
+            response = connection.getresponse()
+            result = response.read().decode()
+            if args.action != "wait-owner" or response.status != 202 or json.loads(result).get("ready"):
+                print(result)
+                return int(response.status != 202)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(result)
+                return 2
+            time.sleep(min(2, remaining))
+    except (OSError, ValueError, KeyError, http.client.HTTPException) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    finally:
+        connection.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_console_utf8()
     parser = argparse.ArgumentParser(
@@ -90,6 +140,38 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--demo", action="store_true", help="Start in synthetic Demo mode")
     p_serve.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 for iPad / LAN supervision")
     p_serve.add_argument("--read-only-lan", action="store_true", help="Make non-localhost LAN viewers read-only")
+    workflows = p_serve.add_mutually_exclusive_group()
+    workflows.add_argument("--workflow-projects", type=Path, help="Opt into real workflows with a trusted local project map")
+    workflows.add_argument("--resume-workflows", type=Path, help="Attach an existing runtime directory for control only, without new submissions")
+
+    workflow = sub.add_parser("workflow", help="Submit or control a workflow on the local Cockpit")
+    workflow.add_argument("--port", type=int)
+    actions = workflow.add_subparsers(dest="action", required=True)
+    submit = actions.add_parser("submit")
+    submit.add_argument("--project", required=True)
+    submit.add_argument("--title", required=True)
+    submit.add_argument("--prompt-file", required=True, type=Path)
+    submit.add_argument("--mode", required=True, choices=("plan", "run"))
+    submit.add_argument("--request-id", help="Stable idempotency key for retries")
+    actions.add_parser("status").add_argument("task_id", nargs="?")
+    for action in ("pause", "resume"):
+        command = actions.add_parser(action)
+        command.add_argument("task_id")
+        command.add_argument("--guidance", default="")
+        command.add_argument("--revision", help="Receipt version returned by wait-owner")
+    wait = actions.add_parser("wait-owner", help="Receive a local owner-only approval once, for this exact run")
+    wait.add_argument("task_id")
+    wait.add_argument("--run-id", required=True)
+    wait.add_argument("--revision", help="Match this exact owner wake, including after cancellation and resubmission")
+    wait.add_argument("--timeout", type=int, default=900, help="Seconds to await approval, 0 to check once")
+    report = actions.add_parser("report", help="Report missing prerequisites or submit an existing result for review")
+    report.add_argument("task_id")
+    report.add_argument("--revision", required=True)
+    report.add_argument("--outcome", required=True,
+                        choices=("prepare", "environment", "permission", "check_permission", "cancel_check",
+                                 "login", "pending", "ready"))
+    report.add_argument("--guidance", default="")
+    report.add_argument("--artifact", help="Relative evidence path in the registered workspace")
 
     p_status = sub.add_parser("status", help="Evaluate dynamic routing recommendation and gate budget")
     p_status.add_argument("--lang", choices=("en", "zh"), default="zh")
@@ -149,6 +231,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("collect-quotas", help="Refresh opted-in provider quota sources once (no inference)")
     sub.add_parser("capture-claude-quota", help="Read Claude statusline stdin and save quota fields only")
 
+    activity = sub.add_parser("activity", help="Observe explicitly linked agent activity (read-only)")
+    activity_sub = activity.add_subparsers(dest="activity_cmd", required=True)
+    bind = activity_sub.add_parser("bind", help="Link an existing task to a Paseo agent")
+    bind.add_argument("--task-id", required=True)
+    bind.add_argument("--agent-id", required=True)
+    activity_sub.add_parser("collect", help="Refresh linked agents once")
+
     p_sess = sub.add_parser("session", help="Register or update an active session satellite")
     p_sess.add_argument("session_id")
     p_sess.add_argument("--role", choices=("hub", "executor", "advisor"), required=True)
@@ -196,12 +285,25 @@ def main(argv: list[str] | None = None) -> int:
 
     store = TriBodyStore(data_dir)
 
+    if args.cmd == "workflow":
+        return workflow_request(args, args.port or int(store.get_config()["server"]["port"]))
+
+    if args.cmd == "activity":
+        observer = ActivityObserver(store)
+        try:
+            result = observer.bind(args.task_id, args.agent_id) if args.activity_cmd == "bind" else observer.collect()
+        except ValueError:
+            print(json.dumps({"ok":False, "error":"Invalid task or agent identifier"}))
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
     if args.cmd == "collect-quotas":
         print(json.dumps(QuotaCollector(store).collect(), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "capture-claude-quota":
         try:
-            if store.get_config().get('collectors', {}).get('quotas', {}).get('enabled'):
+            if sources(store.get_config())['advisor'] == 'claude_code':
                 save_claude_snapshot(data_dir, json.load(sys.stdin))
         except (ValueError, OSError, TypeError, AttributeError):
             pass
@@ -217,6 +319,8 @@ def main(argv: list[str] | None = None) -> int:
             data_dir=data_dir,
             demo_mode=args.demo,
             read_only_lan=args.read_only_lan,
+            workflow_projects=args.workflow_projects,
+            resume_workflows=args.resume_workflows,
         )
         return 0
 

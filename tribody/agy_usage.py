@@ -38,7 +38,7 @@ def _reset_time(value: Any) -> str | None:
     return None
 
 
-def parse_agy_usage(payload: Any) -> dict[str, Any]:
+def parse_agy_usage(payload: Any, *, gemini_group: str | None = None) -> dict[str, Any]:
     """Keep the tighter of the short and weekly limits for each reported pool."""
     invalid = {"status": "invalid_response", "quotas": {}}
     if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
@@ -51,6 +51,7 @@ def parse_agy_usage(payload: Any) -> dict[str, Any]:
 
     stamp = utc_now()
     quotas: dict[str, Any] = {}
+    windows: dict[str, list] = {}
     limits: dict[str, tuple[float, bool]] = {}
     for group in groups:
         if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
@@ -60,10 +61,12 @@ def parse_agy_usage(payload: Any) -> dict[str, Any]:
             if not isinstance(bucket, dict):
                 continue
             bid = str(bucket.get("id", "")).lower()
-            if bid.startswith("gemini-") or "gemini" in name:
-                model = "gemini"
-            elif bid.startswith(("3p-", "claude-")) or "claude" in name:
+            if bid.startswith("3p-") or bid.startswith("claude-") or "claude" in name:
                 model = "claude"
+            elif gemini_group and name == str(gemini_group).lower():
+                model = "gemini"
+            elif not gemini_group and (bid.startswith("gemini-") or "gemini" in name):
+                model = "gemini"
             else:
                 continue
             tag = str(bucket.get("window") or bid.rsplit("-", 1)[-1]).lower()
@@ -71,6 +74,12 @@ def parse_agy_usage(payload: Any) -> dict[str, Any]:
             frac = bucket.get("remaining_fraction")
             if not label or type(frac) not in (float, int) or not 0 <= frac <= 1:
                 continue
+            reset = _reset_time(bucket.get("reset_time"))
+            if reset and reset <= stamp:
+                continue
+            windows.setdefault(model, []).append({
+                "window_label": label, "remaining_pct": round(frac * 100, 1), "resets_at": reset,
+            })
             # Compare before rounding and prefer 5h when both windows tie.
             limit = (frac, label == "7d")
             if model in limits and limits[model] <= limit:
@@ -79,7 +88,8 @@ def parse_agy_usage(payload: Any) -> dict[str, Any]:
             quotas[model] = {
                 "remaining_pct": round(frac * 100.0, 1),
                 "window_label": label,
-                "resets_at": _reset_time(bucket.get("reset_time")),
+                "resets_at": reset,
+                "windows": windows[model],
                 "pool": "gemini" if model == "gemini" else "claude_gpt",
                 "source": "agy_usage",
                 "synced_at": stamp,
@@ -89,7 +99,7 @@ def parse_agy_usage(payload: Any) -> dict[str, Any]:
     return {"status": "ok" if len(quotas) == 2 else "partial", "quotas": quotas}
 
 
-def fetch_agy_usage(timeout: float = 20.0) -> dict[str, Any]:
+def fetch_agy_usage(timeout: float = 20.0, *, gemini_group: str | None = None) -> dict[str, Any]:
     """Run a bounded read-only request without exporting prompts, errors or credentials."""
     try:
         binary = _find_agy()
@@ -117,4 +127,4 @@ def fetch_agy_usage(timeout: float = 20.0) -> dict[str, Any]:
         payload = json.loads(proc.stdout)
     except (ValueError, RecursionError):
         return {"status": "invalid_response", "quotas": {}}
-    return parse_agy_usage(payload)
+    return parse_agy_usage(payload, gemini_group=gemini_group)

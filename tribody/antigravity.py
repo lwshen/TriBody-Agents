@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import re
 import threading
 import time
 from pathlib import Path
@@ -11,38 +10,31 @@ from typing import Any
 
 from .activity import collect_activity
 from .agy_usage import fetch_agy_usage
-from .config import ROLE_IDS, _atomic_write_json, load_config
+from .config import _atomic_write_json, load_config
 from .store import _read_json
+from .telemetry import agy_roles, enabled, mapped_roles
 
 POLL_SECONDS = 60
 MAX_AGE_SECONDS = 150
 CACHE = "antigravity-usage.json"
 
 
-def enabled(config: dict) -> bool:
-    return config.get("collectors", {}).get("antigravity", {}).get("enabled") is True
-
-
-def mapped_roles(config: dict) -> dict[str, str]:
-    """Follow provider labels when roles move. Never charge an unrelated provider."""
-    roles = {}
-    for role in ROLE_IDS:
-        name = str(config.get("roles", {}).get(role, {}).get("provider", "")).strip().lower()
-        if re.search(r"\bclaude[-_ ]+code\b", name):
-            continue
-        if re.search(r"\b(claude|opus|sonnet)\b", name):
-            roles[role] = "claude"
-        elif re.search(r"\b(gemini|antigravity)\b", name):
-            roles[role] = "gemini"
-    return roles
+def poll_usage(config):
+    # Older native configurations may name a localized Gemini group.
+    group = config['collectors']['quotas'].get('antigravity_group')
+    if group and group != 'Gemini Models':
+        return fetch_agy_usage(gemini_group=group)
+    return fetch_agy_usage()
 
 
 def usage_snapshot(data_dir: Path, config: dict, manual: dict) -> tuple[dict, dict]:
     """Overlay recent readings without ever writing them into the manual ledger."""
     active = enabled(config)
-    roles = mapped_roles(config) if active else {}
-    status = "unmapped" if active else "off"
-    info = dict(enabled=active, roles=roles, quota_status=status, activity_status=status, unattributed=0)
+    roles = agy_roles(config)
+    activity_roles = mapped_roles(config) if active else {}
+    status = "unmapped" if active and not activity_roles else "off"
+    info = dict(enabled=active, roles=activity_roles, quota_roles=roles, quota_status="pending" if roles else status,
+                activity_status=status, unattributed=0)
     if not roles:
         return manual, info
 
@@ -90,7 +82,7 @@ class AntigravityMonitor:
         self._next_scan = 0.0
 
     def configure(self, config: dict, demo: bool) -> None:
-        run = not demo and enabled(config) and bool(mapped_roles(config))
+        run = not demo and bool(agy_roles(config))
         with self._lock:
             if run == (self._stop is not None):
                 return
@@ -107,13 +99,13 @@ class AntigravityMonitor:
         while not stop.is_set():
             start = time.monotonic()
             current = load_config(self.data_dir)
-            if not enabled(current) or not mapped_roles(current):
+            if not agy_roles(current):
                 with self._lock:
                     if self._stop is stop:
                         self._stop = None
                 return
             try:
-                result = fetch_agy_usage()
+                result = poll_usage(current)
             except Exception:
                 # Never relay raw CLI diagnostics to browsers or the cache.
                 result = {"status": "unavailable", "quotas": {}}

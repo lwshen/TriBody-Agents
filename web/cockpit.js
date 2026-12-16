@@ -21,6 +21,7 @@
   let toastTimer = 0;
   let inspectedTask = null;
   let cmdItems = [];
+  let requestedBlocker = new URLSearchParams(location.search).get('blocker');
 
   const savedTheme = localStorage.getItem('tribody-theme');
   if (savedTheme === 'light' || savedTheme === 'dark') {
@@ -108,39 +109,92 @@
     $('routingTier').textContent = (routing.tier || 'standard').replace(/_/g, ' ');
   }
 
-  function renderAntigravity() {
-    const ag = state.antigravity;
+  function channelLabel(source) {
+    return { gemini: 'Antigravity · Gemini', codex: 'Codex', claude_code: 'Claude Code',
+      claude_gpt: 'Antigravity · ' + t('agyShared') }[source] || '';
+  }
+
+  function channelMessage(channel) {
+    const zh = i18n.getLang() === 'zh';
+    const provider = channel.source === 'codex' ? 'Codex' : 'agy';
+    const claude = channel.source === 'claude_code';
+    const messages = {
+      ok: t('agyQuotaOk'), pending: t('agyQuotaPending'), partial: t('agyQuotaPartial'),
+      missing_cli: t('agyMissing'), cli_error: t('agyCliError'), invalid_response: t('agyInvalid'),
+      timeout: zh ? provider + ' 查询超时，等待下一次采集' : provider + ' timed out. Retrying automatically.',
+      cli_not_found: zh ? '找不到 Codex，请检查 PATH' : 'Check Codex in PATH',
+      no_quota_data: zh ? '未返回额度，请检查 Codex 登录状态' : 'No quota returned. Check Codex sign-in.',
+      invalid_data: zh ? '无法读取 Claude Code 状态栏数据' : 'Invalid Claude Code status line',
+      waiting_for_claude: zh ? '等待 Claude Code 状态栏上报额度' : 'Waiting for the Claude Code status line',
+      stale: claude ? (zh ? '额度已过期，等待 Claude Code 会话更新' : 'Expired. Waiting for Claude Code.')
+        : (zh ? '额度已过期，等待下一次采集' : 'Quota expired. Waiting for refresh.'),
+      unavailable: zh ? provider + ' 暂不可用，请检查登录状态' : provider + ' unavailable. Check sign-in.',
+    };
+    return messages[channel.status] || t('agyQuotaUnavailable');
+  }
+
+  function renderCollectors() {
+    const info = state.telemetry;
     const row = $('agySync');
-    row.hidden = !!state.is_demo || !ag;
+    const zh = i18n.getLang() === 'zh';
+    row.hidden = !!state.is_demo || !info;
+    const canEdit = !row.hidden && state.can_configure_antigravity && !state.read_only_client;
+    if (!canEdit && $('collectorDialog').open) $('collectorDialog').close();
     if (row.hidden) return;
-    const toggle = $('agyToggle');
-    toggle.hidden = !state.can_configure_antigravity || !!state.read_only_client;
-    toggle.textContent = t(ag.enabled ? 'agyDisable' : 'agyEnable');
-    toggle.setAttribute('aria-pressed', String(ag.enabled));
-    const message = $('agyStatus');
-    if (!ag.enabled) {
-      message.textContent = t(toggle.hidden ? 'agyLocal' : 'agyIntro');
-      return;
+    $('collectorTitle').textContent = zh ? '自动采集' : 'Auto-sync';
+    $('agyToggle').hidden = !canEdit;
+    $('agyToggle').textContent = zh ? '管理采集' : 'Manage sources';
+    const enabled = Object.values(info.channels).filter(c => c.source !== 'manual');
+    const ok = enabled.filter(c => c.status === 'ok').length;
+    const parts = [enabled.length ? (zh ? `额度已同步 ${ok}/${enabled.length}` : `Quotas synced ${ok}/${enabled.length}`)
+      : (zh ? '额度采集已关闭' : 'Quota sync off')];
+    const ag = state.antigravity;
+    if (info.settings.models) {
+      const key = { ok: 'agyActivityOk', pending: 'agyActivityPending', partial: 'agyActivityPartial',
+        unmapped: 'agyUnmapped' }[ag.activity_status];
+      parts.push('Antigravity · ' + t(key || 'agyActivityUnavailable'));
+      if (ag.unattributed > 0) parts.push(t('agyUnattributed').replace('{n}', ag.unattributed));
     }
-    const quotaKey = {
-      ok: 'agyQuotaOk', pending: 'agyQuotaPending', partial: 'agyQuotaPartial',
-      missing_cli: 'agyMissing', timeout: 'agyTimeout', cli_error: 'agyCliError',
-      invalid_response: 'agyInvalid', unmapped: 'agyUnmapped',
-    }[ag.quota_status] || 'agyQuotaUnavailable';
-    const activityKey = {
-      ok: 'agyActivityOk', pending: 'agyActivityPending', partial: 'agyActivityPartial', unmapped: 'agyUnmapped',
-    }[ag.activity_status] || 'agyActivityUnavailable';
-    const parts = [t(quotaKey)];
-    if (activityKey !== quotaKey) parts.push(t(activityKey));
-    if (ag.unattributed > 0) parts.push(t('agyUnattributed').replace('{n}', ag.unattributed));
-    message.textContent = parts.join(' · ');
+    if (info.settings.tasks) parts.push(info.bindings
+      ? (zh ? `已读取任务状态 ${info.available}/${info.bindings}` : `Task states read ${info.available}/${info.bindings}`)
+      : (zh ? '暂无绑定任务' : 'No linked tasks'));
+    $('agyStatus').textContent = parts.join('  ·  ');
+  }
+
+  function editCollectors() {
+    if (!state?.can_configure_antigravity || state?.is_demo || state?.read_only_client) return;
+    const cfg = state.telemetry.settings;
+    const zh = i18n.getLang() === 'zh';
+    const row = (key, label, hint) => `<label class="collector-row">
+      <span>${esc(label)}<small>${esc(hint)}</small></span>
+      <input type="checkbox" name="${key}" ${cfg[key] ? 'checked' : ''}></label>`;
+    $('collectorHeading').textContent = zh ? '管理自动采集' : 'Manage auto-sync';
+    $('saveCollectors').textContent = zh ? '保存并应用' : 'Save and apply';
+    $('collectorError').hidden = true;
+    $('collectorFields').innerHTML = `<fieldset><legend>${zh ? '额度来源' : 'Quota sources'}</legend>
+      ${row('gemini', 'Gemini', zh ? '通过 Antigravity 每分钟更新' : 'Updated every minute by Antigravity')}
+      ${row('codex', 'Codex', zh ? '使用本机登录的 Codex 订阅额度' : 'Use the signed-in Codex subscription')}
+      ${row('claude', 'Claude', zh ? '单独选择订阅渠道，采集失败时不会切换来源' : 'Choose a subscription. No fallback between pools.')}
+      <label>${zh ? 'Claude 额度来源' : 'Claude quota source'}
+        <select name="claude_source">
+          <option value="claude_code">${zh ? 'Claude Code 独立订阅 · 状态栏' : 'Claude Code subscription · status line'}</option>
+          <option value="claude_gpt">Antigravity · ${t('agyShared')}</option>
+        </select>
+      </label>
+    </fieldset><fieldset><legend>${zh ? '运行状态' : 'Activity'}</legend>
+      ${row('models', zh ? 'Antigravity 模型活动' : 'Antigravity models', zh ? '从本机会话索引读取模型忙闲，不读取对话正文' : 'Check model activity from local session metadata.')}
+      ${row('tasks', zh ? 'Paseo 任务追踪' : 'Paseo task activity', zh ? '仅检查已绑定的会话，保留工具动作摘要' : 'Only linked sessions and tool summaries.')}
+    </fieldset>`;
+    $('collectorForm').elements.namedItem('claude_source').value = cfg.claude_source;
+    $('collectorDialog').showModal();
   }
 
   function renderQuotas() {
     const nodes = state?.orbit?.nodes || [];
     const lang = i18n.getLang();
     const ro = !!state?.read_only_client;
-    const auto = state.antigravity?.enabled && !state.is_demo ? state.antigravity.roles || {} : {};
+    const channels = state.telemetry?.channels || {};
+    const auto = Object.fromEntries(Object.entries(channels).filter(([, c]) => c.source !== 'manual'));
     const roleSelect = $('quotaForm').elements.namedItem('role');
     for (const option of roleSelect.options) option.disabled = !!auto[option.value];
     if (!roleSelect.value || auto[roleSelect.value]) {
@@ -150,19 +204,17 @@
     $('quotaForm').querySelector('button[type=submit]').disabled = $('popoverCalibrate').hidden;
     $('quotaGrid').innerHTML = nodes.map(n => {
       const activity = i18n.activityLabel(n);
-      const pool = i18n.quotaPool(n);
       const windowLabel = i18n.quotaWindow(n);
-      const quotaSource = pool ? `agy · ${pool}` : auto[n.id] ? 'agy' : windowLabel;
-      const synced = n.synced_at && pool ? t('agyUpdated').replace('{time}', formatAgo(n.synced_at)) : '';
+      const channel = auto[n.id];
+      const quotaSource = channel ? channelLabel(channel.source) : windowLabel;
+      const synced = n.synced_at ? t('agyUpdated').replace('{time}', formatAgo(n.synced_at)) : '';
       const burn = typeof n.burn_rate_pct_per_h === 'number' ? `−${n.burn_rate_pct_per_h.toFixed(1)}%/h` : '—';
       const eta = typeof n.eta_minutes === 'number' ? (n.eta_minutes >= 60 ? `${(n.eta_minutes / 60).toFixed(1)}h` : `${n.eta_minutes}m`) : '—';
       const resetTxt = formatCountdown(n.resets_at);
       const pKey = { normal: 'pressureNormal', warning: 'pressureWarning', critical: 'pressureCritical' }[n.pressure] || 'pressureUnknown';
       const quota = state?.quotas?.[n.id] || {};
-      const automatic = String(quota.source || '').startsWith('auto:');
-      const waiting = !state?.is_demo && state?.config?.collectors?.quotas?.enabled && !quota.synced_at;
-      const quotaNote = quota.stale ? (lang === 'zh' ? '数据已过期' : 'Stale data') : automatic ? `${lang === 'zh' ? '自动更新' : 'Auto updated'} · ${formatAgo(quota.synced_at)}` : waiting ? (lang === 'zh' ? (n.id === 'advisor' ? '等待 Claude 会话更新' : '等待自动采集') : 'Waiting for quota update') : '';
-      const windowDetails = (quota.windows || []).map(w => `${w.window_label}: ${w.remaining_pct}%`).join(' · ');
+      const windows = channel && n.remaining_pct != null ? (quota.windows || []) : [];
+      const alert = channel && channel.status !== 'ok' ? channelMessage(channel) : '';
       return `
         <article class="quota-card" style="--card-accent:${esc(n.color)}">
           <div class="quota-head">
@@ -190,9 +242,11 @@
             </div>
           </div>
           <div class="quota-foot">
-            <span title="${esc(windowDetails)}">${esc(quotaSource)}${!auto[n.id] && quotaNote ? ` · ${esc(quotaNote)}` : ''}</span>
-            ${auto[n.id] ? `<span>${esc(synced)}</span>` : ro ? '' : `<button type="button" class="ghost" style="padding:3px 7px" data-edit-quota="${esc(n.id)}">${t('calibrateBtn')}</button>`}
+            <span>${esc(quotaSource)}</span>
+            ${channel ? `<span>${esc(synced)}</span>` : ro ? '' : `<button type="button" class="ghost" style="padding:3px 7px" data-edit-quota="${esc(n.id)}">${t('calibrateBtn')}</button>`}
+            ${alert ? `<span class="channel-alert">${esc(alert)}</span>` : ''}
           </div>
+          ${windows.length ? `<div class="collector-windows">${windows.map(w => `<span>${esc(w.window_label)} · ${esc(w.remaining_pct)}%</span>`).join('')}</div>` : ''}
         </article>
       `;
     }).join('');
@@ -201,6 +255,7 @@
   function renderMenuBarPopover() {
     const nodes = state?.orbit?.nodes || [];
     const pending = (state?.decisions || []).filter(d => d.status === 'pending');
+    const blockers = pendingBlockers();
     const running = (state?.tasks || []).filter(tk => tk.status === 'in_progress' || tk.status === 'review');
     const roles = state?.config?.roles || {};
     const ro = !!state?.read_only_client;
@@ -212,8 +267,8 @@
     }).join('');
 
     // Popover header
-    $('popoverStatus').textContent = pending.length
-      ? t('popoverPending').replace('{n}', pending.length)
+    $('popoverStatus').textContent = pending.length + blockers.length
+      ? t('popoverPending').replace('{n}', pending.length + blockers.length)
       : running.length
         ? t('popoverRunning').replace('{n}', running.length)
         : t('popoverReady');
@@ -236,7 +291,13 @@
 
     // Top pending decision inside popover
     const decEl = $('popoverDecision');
-    if (pending.length) {
+    if (blockers.length) {
+      const task = blockers[0];
+      decEl.hidden = false;
+      const zh = i18n.getLang() === 'zh';
+      decEl.innerHTML = `<strong class="blocker-meta">${esc(blockedCount(blockers.length, zh))}</strong>
+        <p>${esc(blockerStep(task, zh))}</p><p>${esc(blockerSummary(task, zh))}</p>${blockerAction(task, zh)}`;
+    } else if (pending.length) {
       const top = pending[0];
       decEl.hidden = false;
       decEl.innerHTML = `
@@ -258,23 +319,93 @@
           const pct = Math.max(8, Math.min(100, Number(tk.progress) || 50));
           return `
             <button type="button" class="popover-task-row" style="--row-color:${esc(color)}" data-inspect-task="${esc(tk.task_id)}">
-              <i class="charge-bg" style="width:${pct}%"></i>
+              ${tk.workflow ? '' : `<i class="charge-bg" style="width:${pct}%"></i>`}
               <span class="popover-task-title">${esc(tk.title)}</span>
-              <b class="popover-task-pct">${pct}%</b>
+              <b class="popover-task-pct">${tk.workflow ? esc(workflowLabel(tk.workflow)) : pct + '%'}</b>
             </button>
           `;
         }).join('')
-      : `<p class="empty-note" style="margin:0">${t('popoverNoTasks')}</p>`;
+      : blockers.length ? '' : `<p class="empty-note" style="margin:0">${t('popoverNoTasks')}</p>`;
   }
+
+  const { needsResponse, step: blockerStep, count: blockedCount } = window.TriBodyBlockers;
+  const pendingBlockers = () => window.TriBodyBlockers.list(state);
+  const blockerSummary = (task, zh) => window.TriBodyBlockers.summary(state, task, zh);
+  const baseTitle = document.title;
+  let lastNotice = '';
+
+  function blockerAction(task, zh) {
+    return workflowActions(task, zh) ||
+      `<button type="button" data-inspect-task="${esc(task.task_id)}">${t('inspectBtn')}</button>`;
+  }
+
+  function renderBlockerNotice(blockers, zh) {
+    const notice = $('blockerNotice');
+    const jump = $('blockerJump');
+    const count = blockedCount(blockers.length, zh);
+    jump.hidden = notice.hidden = !blockers.length;
+    const title = blockers.length ? count + ' · ' + baseTitle : baseTitle;
+    if (document.title !== title) document.title = title;
+    if (jump.textContent !== count) jump.textContent = count;
+    const cards = blockers.map(task => {
+      const w = task.workflow;
+      const label = w && workflowLabel(w);
+      const heading = zh ? '任务阻塞' : 'Blocked';
+      const age = task.updated_at ? new Date(task.updated_at).toLocaleString(zh ? 'zh-CN' : 'en-GB',
+        { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+      return `<div class="blocker-row">
+        <div class="blocker-copy">
+          <div class="blocker-meta"><strong>${heading}${label && label !== heading ? ' · ' + esc(label) : ''}</strong>
+            <span>${esc(blockerStep(task, zh))}</span>
+            ${age ? `<time>${zh ? '更新于' : 'Updated'} ${esc(age)}</time>` : ''}
+          </div>
+          <b>${esc(task.title)}</b>
+          <p>${esc(blockerSummary(task, zh))}</p>
+        </div>
+        ${blockerAction(task, zh)}
+      </div>`;
+    });
+    const more = cards.length > 1 ? `<details><summary>${zh ? '其余阻塞任务' : 'More blocked tasks'} · ${cards.length - 1}</summary>${cards.slice(1).join('')}</details>` : '';
+    const html = (cards[0] || '') + more;
+    // Keep keyboard focus and expanded rows intact on the five-second poll.
+    if (html === lastNotice) return;
+    const expanded = notice.querySelector('details')?.open;
+    lastNotice = html;
+    notice.innerHTML = html;
+    if (expanded && more) notice.querySelector('details').open = true;
+    $('blockerAnnouncement').textContent = blockers.length
+      ? count + ' · ' + blockerStep(blockers[0], zh) + ' · ' + blockerSummary(blockers[0], zh)
+      : (zh ? '当前无阻塞任务' : 'No blocked tasks');
+  }
+
+  $('blockerJump').onclick = () => {
+    toggleMenuBar(false);
+    const notice = $('blockerNotice');
+    const more = notice.querySelector('details');
+    if (more) more.open = true;
+    notice.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  };
 
   function renderDecisions() {
     const list = (state?.decisions || []).filter(d => d.status === 'pending');
     const ro = !!state?.read_only_client;
-    if (!list.length) {
+    const zh = i18n.getLang() === 'zh';
+    const blockers = pendingBlockers();
+    renderBlockerNotice(blockers, zh);
+    if (!list.length && !blockers.length) {
       $('decisionsList').innerHTML = `<p class="empty-note">${t('decisionsEmpty')}</p>`;
       return;
     }
-    $('decisionsList').innerHTML = list.map(d => `
+    $('decisionsList').innerHTML = blockers.map(task => `
+      <div class="decision-card blocker-card">
+        <div class="blocker-meta">${esc(blockerStep(task, zh))}</div>
+        <p>${esc(task.title)}</p>
+        <p>${esc(blockerSummary(task, zh))}</p>
+        <div class="decision-options">${workflowActions(task, zh)}
+          <button type="button" data-inspect-task="${esc(task.task_id)}">${t('inspectBtn')}</button>
+        </div>
+      </div>`).join('') + list.map(d => `
       <div class="decision-card">
         <p>${esc(d.question)}</p>
         <div class="decision-options">
@@ -294,11 +425,13 @@
       in_progress: tasks.filter(x => x.status === 'in_progress').length,
       review: tasks.filter(x => x.status === 'review').length,
       done: tasks.filter(x => x.status === 'done').length,
+      blocked: tasks.filter(x => x.status === 'blocked').length,
     };
     const statusSpecs = [
       ['all', `${t('filterAll')} ${counts.all}`],
-      ['in_progress', `${t('filterRunning')} ${counts.in_progress}`],
+      ['in_progress', `${state?.is_demo ? t('filterRunning') : (i18n.getLang() === 'zh' ? '任务进行中' : 'Tasks in progress')} ${counts.in_progress}`],
       ['review', `${t('filterReview')} ${counts.review}`],
+      ...(counts.blocked ? [['blocked', `${t('statusBlocked')} ${counts.blocked}`]] : []),
       ['done', `${t('filterDone')} ${counts.done}`],
     ];
     $('statusFilters').innerHTML = statusSpecs.map(([val, lbl]) =>
@@ -312,6 +445,104 @@
     ].join('');
   }
 
+  function workflowLabel(w) {
+    const zh = i18n.getLang() === 'zh';
+    if (w.work?.status === 'permission') {
+      if (w.work.check === 'requested') return zh ? '等待主会话核对权限' : 'Awaiting permission check';
+      if (w.work.check === 'claimed') return zh ? '主会话已接单核对权限' : 'Permission check claimed';
+      return zh ? '需要外部授权' : 'External approval required';
+    }
+    if (w.work) return zh ? w.work.label : ({
+      environment: 'Environment unavailable', login: 'Waiting for login',
+      pending: 'Work pending', preparing: 'Checking environment', waiting: 'Awaiting owner', active: 'Owner assigned',
+    })[w.work.status];
+    if (w.state === 'blocked' && w.blocker?.kind === 'approval') {
+      if (w.blocker.decision === 'approve') return zh ? '已记录授权' : 'Approval recorded';
+      return w.blocker.decision ? (zh ? '未授权' : 'Not approved') : (zh ? '待授权' : 'Approval required');
+    }
+    const labels = {
+      queued: ['排队中', 'Queued'], planned: ['计划待确认', 'Plan ready'],
+      owner_wait: ['等待主会话接单', 'Waiting for owner'], owner_active: ['主会话已接单', 'Claimed by owner'],
+      paused: ['已暂停', 'Paused'], blocked: ['等待处理', 'Blocked'],
+      interrupted: ['中断待核对', 'Interrupted'], advisor: ['等待顾问意见', 'Advisor required'],
+      quota: ['等待额度恢复', 'Waiting for quota'], done: ['已验收', 'Accepted'],
+      stopped: ['等待复盘', 'Rework limit reached'], plan: ['规划中', 'Planning'],
+      execute: ['执行中', 'Executing'], verify: ['验证中', 'Testing'], review: ['复核中', 'Reviewing'],
+      pausing: ['本步结束后暂停', 'Pausing after step'],
+    };
+    return labels[w.pause ? 'pausing' : w.state === 'running' ? w.stage : w.state][zh ? 0 : 1];
+  }
+
+  function workflowActions(task, zh) {
+    const w = task.workflow;
+    if (!w || !state.workflow_controls || w.pause || ['done', 'stopped'].includes(w.state)) return '';
+    if (needsResponse(w)) {
+      if (w.work?.status === 'preparing') return '';
+      const label = w.work ? ({
+        active: ['查看交接', 'View handoff'], waiting: ['查看交接', 'View handoff'],
+        permission: w.work.check ? ['查看核对进度', 'View check'] : ['处理授权阻塞', 'Review approval issue'],
+        environment: ['处理环境问题', 'Check environment'],
+        login: ['核对登录', 'Check login'], pending: ['补充执行结果', 'Provide results'],
+      }[w.work.status] || ['处理阻塞', 'Resolve blocker']) : {
+        approval: w.blocker?.decision === 'approve' ? ['查看交接', 'View handoff'] : ['查看授权申请', 'Review request'],
+        login: ['核对登录', 'Check login'], evidence: ['补充结果', 'Provide results'],
+        advisor: ['提供顾问意见', 'Give advice'], interrupted: ['核对进度', 'Check progress'],
+        verify: ['重新验收', 'Recheck'], clarify: ['补充要求', 'Clarify'],
+      }[w.blocker?.kind] || ['处理阻塞', 'Resolve blocker'];
+      const retry = w.wake?.retry ? `<button type="button" data-workflow-id="${esc(task.task_id)}"
+        data-action="retry-wake">${zh ? '重新唤醒' : 'Retry wake'}</button>` : '';
+      return `<button type="button" class="primary resolve-blocker" data-workflow-id="${esc(task.task_id)}" data-action="respond" aria-haspopup="dialog">${label[zh ? 0 : 1]}</button>` + retry;
+    }
+    const pause = ['running', 'queued', 'quota'].includes(w.state);
+    const label = pause ? (zh ? '暂停' : 'Pause') : w.state === 'planned' ?
+      (zh ? '确认执行' : 'Run plan') : (zh ? '继续' : 'Resume');
+    const cancel = w.pending_request
+      ? `<button type="button" data-workflow-id="${esc(task.task_id)}" data-action="withdraw">${zh ? '撤回授权' : 'Withdraw approval'}</button>` : '';
+    return `<button type="button" data-workflow-id="${esc(task.task_id)}" data-action="${pause ? 'pause' : 'resume'}">${label}</button>` + cancel;
+  }
+
+  function workflowDetail(task, zh) {
+    const w = task.workflow;
+    const evidence = w.checks?.results || [];
+    return `<section class="activity-section">
+      <h3>${esc(workflowLabel(w))}${w.total ? ` · ${w.count}/${w.total} ${zh ? '步骤完成' : 'steps completed'}` : ''}</h3>
+      <div class="task-meta">${esc(w.linked_task)} ${esc(w.provider)} ${esc(w.run_id)}</div>
+      <div class="task-actions">${workflowActions(task, zh)}</div>
+      ${[needsResponse(w) ? blockerSummary(task, zh) : w.reason, w.feedback, w.result].filter(Boolean).map(s => `<p class="workflow-reason">${esc(s)}</p>`).join('')}
+      <ol class="workflow-steps">${(w.steps || []).map((s, i) =>
+        `<li ${i === w.count ? 'aria-current="step"' : ''}>${i < w.count ? '✓ ' : ''}${esc(s)}
+        ${w.completed[i] ? `<small>${esc(w.completed[i])}</small>` : ''}</li>`).join('')}</ol>
+      ${evidence.map(r => `<p>${r.ok ? '✓' : '×'} ${esc(r.command)}</p>`).join('')}
+    </section>`;
+  }
+
+  function runtimeInfo(task) {
+    const activity = state?.task_activity?.[task.workflow?.linked_task || task.task_id];
+    const zh = i18n.getLang() === 'zh';
+    const status = activity?.runtime_status || 'unlinked';
+    const labels = {
+      unlinked: ['未接入运行事件', 'No runtime connection'],
+      running: ['Agent 正在运行', 'Agent running'],
+      idle: ['Agent 空闲', 'Agent idle'],
+      closed: ['会话已关闭', 'Session closed'],
+      stopped: ['Agent 已停止', 'Agent stopped'],
+      waiting_permission: ['等待授权', 'Waiting for permission'],
+      waiting: ['等待输入', 'Waiting for input'],
+      initializing: ['会话启动中', 'Starting session'],
+      error: ['会话出错', 'Session error'],
+      disabled: ['运行观察已关闭', 'Observer disabled'],
+      unknown: ['运行状态未知', 'Runtime state unknown'],
+    };
+    const observed = (labels[status] || labels.unknown)[zh ? 0 : 1];
+    return { activity, status, observed, label: task.workflow ? workflowLabel(task.workflow) : observed };
+  }
+
+  function activitySummary(event) {
+    const zh = i18n.getLang() === 'zh';
+    const verbs = { read: ['读取文件', 'Read file'], write: ['写入文件', 'Write file'], edit: ['修改文件', 'Edit file'], shell: ['执行命令', 'Run command'], tool: ['调用工具', 'Use tool'] };
+    return `${(verbs[event.action] || verbs.tool)[zh ? 0 : 1]} · ${event.target || event.tool}`;
+  }
+
   function renderTasks() {
     const roles = state?.config?.roles || {};
     const q = filterQuery.trim().toLowerCase();
@@ -319,7 +550,7 @@
     const tasks = (state?.tasks || []).filter(task => {
       if (filterStatus !== 'all' && task.status !== filterStatus) return false;
       if (filterRole && task.owner !== filterRole) return false;
-      if (q && !`${task.title} ${task.project} ${task.notes} ${task.task_id}`.toLowerCase().includes(q)) return false;
+      if (q && !`${task.title} ${task.project} ${task.notes} ${task.task_id} ${task.workflow?.linked_task || ''}`.toLowerCase().includes(q)) return false;
       return true;
     });
     $('taskCount').textContent = `${tasks.length}`;
@@ -346,31 +577,48 @@
     $('tasksList').innerHTML = tasks.map(task => {
       const rInfo = roles[task.owner] || {};
       const color = rInfo.color || '#22d3ee';
-      const pct = Math.max(0, Math.min(100, Number(task.progress) || 50));
-      const canMutate = !ro && !state.is_demo && task.status !== 'done';
+      const pct = Math.max(0, Math.min(100, Number(task.progress) || 0));
+      const canMutate = !task.workflow && !ro && !state.is_demo && task.status !== 'done';
+      const w = task.workflow;
+      const runtime = runtimeInfo(task);
+      const zh = i18n.getLang() === 'zh';
+      const badge = task.status === 'blocked' && runtime.label !== t('statusBlocked')
+        ? t('statusBlocked') + ' · ' + runtime.label : runtime.label;
+      const activity = runtime.activity;
+      const last = activity?.events?.slice(-1)[0];
       return `
-        <article class="task-row" style="--task-color:${esc(color)}">
-          <div class="task-charge-strip" style="width:${pct}%"></div>
+        <article class="task-row" data-status="${esc(task.status)}" style="--task-color:${esc(color)}">
+          ${w ? '' : `<div class="task-charge-strip" style="width:${pct}%"></div>`}
           <div class="task-top">
             <div class="task-title-wrap">
               <span class="task-dot"></span>
               <span class="task-title">${esc(task.title)}</span>
             </div>
-            <span class="badge" data-status="${esc(task.status)}">${esc(statusLabel(task.status))} · ${pct}%</span>
+            <span class="badge" data-status="${esc(task.status)}">${state.is_demo ? `${esc(statusLabel(task.status))} · ${pct}%` : esc(badge)}</span>
           </div>
           <div class="task-meta">
+            ${w?.linked_task ? `<span>${esc(w.linked_task)}</span>` : ''}
             <span>${esc(task.task_id)}</span>
             <span>${esc(rInfo.name || task.owner)}</span>
             <span>${esc(task.project)}</span>
             <span>${esc(task.track)}</span>
             <span>${esc(stageLabel(task.stage))}</span>
+            ${w && w.total ? `<span>${w.count}/${w.total} ${zh ? '步骤完成' : 'steps completed'}</span>` : ''}
+            ${state.is_demo || w ? '' : `<span>${zh ? '任务上报' : 'Reported'}: ${esc(statusLabel(task.status))} · ${pct}%</span>`}
             <span>${formatAgo(task.updated_at)}</span>
             ${task.rework_count ? `<span>R${task.rework_count}</span>` : ''}
             ${task.receipt_verified === true ? '<span>SHA-256 ✓</span>' : ''}
           </div>
+          ${w ? `<div class="task-runtime">${esc(needsResponse(w) ? blockerSummary(task, zh) : w.reason || w.result || w.steps?.[w.count] || w.provider)}</div>` : ''}
+          ${state.is_demo || (w && !activity) ? '' : `<div class="task-runtime">
+            ${activity ? `<strong>${w ? esc(runtime.observed) + ' · ' : ''}${esc(activity.provider || 'Paseo')} ${esc(activity.model || '')}</strong><span>${zh ? '状态检查' : 'Checked'}: ${formatAgo(activity.checked_at)}</span>` : `<span>${zh ? '尚未关联真实会话，上报进度不代表 Agent 正在执行。' : 'Reported progress does not confirm an active agent session.'}</span>`}
+            ${last ? `<span>${zh ? '最近工具动作' : 'Latest tool action'}: ${esc(activitySummary(last))}</span>` : ''}
+          </div>`}
           ${task.notes ? `<p class="task-notes">${esc(task.notes)}</p>` : ''}
           <div class="task-actions">
             <button type="button" data-inspect-task="${esc(task.task_id)}">${t('inspectBtn')}</button>
+            ${workflowActions(task, zh)}
+            ${canMutate && task.status === 'blocked' ? `<button type="button" data-task-status="${esc(task.task_id)}" data-next="in_progress">${zh ? '解除阻塞（仅更新记录）' : 'Unblock record only'}</button>` : ''}
             ${canMutate && task.status !== 'review' ? `<button type="button" data-task-status="${esc(task.task_id)}" data-next="review">${t('markReview')}</button>` : ''}
             ${canMutate ? `<button type="button" data-task-rework="${esc(task.task_id)}">${t('markRework')}</button>` : ''}
             ${canMutate ? `<button type="button" data-task-status="${esc(task.task_id)}" data-next="done">${t('markDone')}</button>` : ''}
@@ -385,6 +633,21 @@
     if (!task) return;
     inspectedTask = task;
     const roles = state?.config?.roles || {};
+    const zh = i18n.getLang() === 'zh';
+    const runtime = runtimeInfo(task);
+    const activity = runtime.activity;
+    const statuses = { completed: ['已完成', 'Completed'], failed: ['失败', 'Failed'], running: ['执行中', 'Running'], pending: ['等待', 'Pending'], cancelled: ['已取消', 'Cancelled'], canceled: ['已取消', 'Cancelled'], unknown: ['未知', 'Unknown'] };
+    const tools = activity?.events || [];
+    const activityHtml = state.is_demo || (task.workflow && !activity) ? '' : `<section class="activity-section">
+      <h3>${zh ? 'Agent 实际运行状态' : 'Actual agent state'}</h3>
+      <p><strong>${esc(runtime.observed)}</strong>${activity ? ` · ${esc(activity.provider || 'Paseo')} ${esc(activity.model || '')}` : ''}</p>
+      ${activity ? `<div class="task-meta"><span>${zh ? '来源' : 'Source'}: Paseo</span><span>${zh ? '会话' : 'Session'}: ${esc((activity.agent_id || '').slice(0, 8))}</span><span>${zh ? '状态检查' : 'Checked'}: ${formatAgo(activity.checked_at)}</span><span>${zh ? '会话最后活动' : 'Session last active'}: ${formatAgo(activity.last_activity_at)}</span></div>` : ''}
+      <p class="activity-help">${activity ? (zh ? '这是关联会话的真实工具记录，可能包含同一会话中的其他工作。空闲或工具执行成功不等于任务已验收。' : 'Observed tools belong to the linked session, which may include other work. An idle agent or successful tool does not mean the task is verified.') : (zh ? '尚未关联真实 Agent 会话。任务阶段和百分比来自上报，不是实时执行证据。' : 'No agent session is linked. Reported stages and percentages are not runtime evidence.')}</p>
+      ${activity?.enabled && (activity.stale || !activity.available) ? `<p class="activity-help">${zh ? '观察源暂不可用或数据已过期；下方仅显示最后保存的历史。' : 'Source unavailable or stale; showing saved history only.'}</p>` : ''}
+      <h3>${zh ? '最近工具活动' : 'Recent tool activity'}</h3>
+      <p class="activity-help">${zh ? '仅显示动作与目标摘要，不显示文件正文、完整参数和工具输出。来源未提供动作时间时，按原始顺序展示。' : 'Action and target summaries only; file contents, full arguments and outputs are omitted. Items without timestamps retain source order.'}</p>
+      ${tools.length ? `<ol class="activity-list">${tools.slice().reverse().map((event, index) => `<li><div class="feed-meta"><span>${event.at ? esc(new Date(event.at).toLocaleTimeString()) : `#${tools.length-index}`}</span><span>${esc((statuses[event.status] || statuses.unknown)[zh ? 0 : 1])}</span></div><p>${esc(activitySummary(event))}</p><small>${esc(event.tool)}</small></li>`).join('')}</ol>` : `<p class="empty-note">${zh ? '尚无工具活动记录' : 'No tool activity observed'}</p>`}
+    </section>`;
     $('detailHeading').textContent = `${task.task_id} · ${task.title}`;
     const evHtml = (task.events || []).length
       ? `<ul class="feed-list">${task.events.slice().reverse().map(ev => `<li><div class="feed-meta"><span>${esc((ev.at || '').slice(11, 19))}</span></div><p>${esc(ev.detail)}</p></li>`).join('')}</ul>`
@@ -394,13 +657,19 @@
         <span>${esc(roles[task.owner]?.name || task.owner)}</span>
         <span>${esc(task.project)}</span>
         <span>${esc(task.track)}</span>
-        <span>${task.progress ?? 0}%</span>
+        ${task.workflow ? '' : `<span>${task.progress ?? 0}%</span>`}
       </div>
       ${task.notes ? `<p style="font-size:13px;line-height:1.5;margin:0 0 12px">${esc(task.notes)}</p>` : ''}
+      ${task.workflow ? workflowDetail(task, zh) : ''}
+      ${activityHtml}
       <h3 style="font-size:12px;color:var(--ink-3);margin:0 0 8px">${t('detailEvents')}</h3>
       ${evHtml}
     `;
-    $('taskDetailDialog').showModal();
+    if (!$('taskDetailDialog').open) {
+      $('taskDetailDialog').showModal();
+      $('detailHeading').focus({ preventScroll: true });
+      $('taskDetailDialog').scrollTop = 0;
+    }
   }
 
   function renderFeeds() {
@@ -463,20 +732,27 @@
     $('statusText').textContent = isDemo ? t('statusDemo') : t('statusLive');
     $('readOnlyPill').hidden = !ro;
     $('newTaskBtn').hidden = ro;
-    demoBtn.disabled = ro;
+    demoBtn.disabled = ro || !!state?.workflow_projects;
     demoBtn.setAttribute('aria-pressed', String(isDemo));
     demoBtn.textContent = isDemo ? t('btnDemoOn') : t('btnDemoOff');
   }
 
   function renderAll() {
     renderStatusBar();
+    renderDecisions();
+    if (requestedBlocker && state.workflow_controls && !state.is_demo) {
+      const target = pendingBlockers().find(t => t.workflow?.blocker &&
+        (t.task_id === requestedBlocker || t.workflow.linked_task === requestedBlocker));
+      requestedBlocker = null;
+      if (target && !document.querySelector('dialog[open]')) openBlocker(target);
+    }
     renderRouting();
-    renderAntigravity();
+    renderCollectors();
     renderQuotas();
     renderMenuBarPopover();
-    renderDecisions();
     renderFilters();
     renderTasks();
+    if ($('taskDetailDialog').open && inspectedTask) openTaskDetail(inspectedTask.task_id);
     renderFeeds();
     renderRoleCustomizer();
     orbitScene.update(state?.orbit);
@@ -606,7 +882,7 @@
       ['> Open iPad / LAN Supervision', () => openLanModal()],
       ['> Open Fullscreen 3D Orbit', () => window.open('/orbit', '_blank')],
       ...($('popoverCalibrate').hidden ? [] : [['> Calibrate Role Quota', () => $('quotaDialog').showModal()]]),
-      ['> New Task (N)', () => $('newTaskDialog').showModal()],
+      ['> New Task (N)', () => $('newTaskBtn').click()],
     ];
     const tasks = (state?.tasks || []).map(tk => [`${tk.task_id} · ${tk.title}`, () => openTaskDetail(tk.task_id)]);
     const pool = isAction ? actions : [...tasks, ...actions];
@@ -676,21 +952,28 @@
     localStorage.setItem('tribody-theme', next);
   };
   $('refreshBtn').onclick = () => refresh();
-  $('agyToggle').onclick = async () => {
-    const toggle = $('agyToggle');
-    if (!state?.can_configure_antigravity || state.is_demo || state.read_only_client || toggle.disabled) return;
-    toggle.disabled = true;
+  $('agyToggle').onclick = editCollectors;
+  $('collectorForm').onsubmit = async e => {
+    e.preventDefault();
+    if (!state.can_configure_antigravity || state.is_demo || state.read_only_client) return;
+    const controls = e.currentTarget.elements;
+    const settings = Object.fromEntries(['gemini', 'claude', 'codex', 'models', 'tasks']
+      .map(k => [k, controls.namedItem(k).checked]));
+    settings.claude_source = controls.namedItem('claude_source').value;
+    $('saveCollectors').disabled = true;
     try {
-      await api('/api/antigravity', {
+      await api('/api/collectors', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-TriBody-Local': '1' },
-        body: JSON.stringify({ enabled: !state.antigravity.enabled }),
+        body: JSON.stringify(settings),
       });
+      $('collectorDialog').close();
       await refresh();
     } catch {
-      showToast(t('agyError'));
+      $('collectorError').hidden = false;
+      $('collectorError').textContent = t('agyError');
     } finally {
-      toggle.disabled = false;
+      $('saveCollectors').disabled = false;
     }
   };
   $('demoToggle').onclick = async () => {
@@ -734,7 +1017,251 @@
   window.addEventListener('tribody-filter-role', e => { filterRole = e.detail || ''; renderFilters(); renderTasks(); });
   $('taskSearch').oninput = e => { filterQuery = e.target.value; renderTasks(); };
 
+  // Polls leave this form alone. A decision stays local. Only a retry submits guidance.
+  let respondingTo = null;
+  let responseOrigin = null;
+  const decisions = ['approve', 'decline', 'withdraw'];
+  function responseCopy({ kind, route }, zh, work) {
+    const recheck = {
+      advisor: ['提供顾问意见', 'Provide advisor guidance'],
+      interrupted: ['已核对原进程和已有成果', 'Previous run and results checked'],
+      verify: ['已检查验收环境，重新验证', 'Environment checked, rerun checks'],
+    }[kind] || ['已解决问题，重新检查', 'Resolved, recheck'];
+    // Label, consequence and submit action.
+    return zh ? {
+      approve: ['同意授权', route === 'owner'
+        ? '由在线等待的主会话接单。收到操作结果后，系统会自动复核。'
+        : '自动重试当前步骤。授权仅限本轮，仍需通过平台审批和验收。', '授权并继续'],
+      decline: ['不授权', '保留当前进度，等待其他处理方式。', '确认不授权'],
+      withdraw: ['撤回本次授权', '仅更新本机记录。如已交接，请同时通知主会话。', '确认撤回'],
+      evidence: ['已有结果，提交复核', '先检查本地证据文件，不新增授权。', '检查并复核'],
+      check_permission: ['请主会话核对授权', '还没有运行结果时选此项。无需提供项目 ID 或证据。', '提交核对请求'],
+      cancel_check: ['取消核对请求', '保留原任务和阻塞原因。', '确认取消核对'],
+      prepare: work?.frontend ? ['恢复环境并交给主会话', '核对前端版本，必要时启动本地服务。不会上传原件。', '恢复并交接']
+        : ['交给主会话执行', '主会话在线等待时可接单，不会直接复核。', '请求执行'],
+      pending: ['尚未执行，记录原因', '保留当前步骤，不调用模型。', '保存进度'],
+      ready: ['已有结果，检查证据', '证据齐全后才启动复核。', '检查并复核'],
+      login: ['我已在原应用完成登录', '重新检查登录状态，无需提供密码或验证码。', '重新检查登录'],
+      clarify: ['补充要求', '', '按新要求重试'],
+      resolved: [recheck[0], '', '提交并继续'],
+    } : {
+      approve: ['Approve this request', route === 'owner'
+        ? 'A listening owner receives this step. The workflow resumes on receipt of results.'
+        : 'Retry this step once within its existing permissions. Platform checks still apply.', 'Approve and resume'],
+      decline: ['Decline', 'Keep progress and wait for another solution.', 'Confirm decline'],
+      withdraw: ['Withdraw approval', 'Updates the local record only. Notify the owner if already shared.', 'Confirm withdrawal'],
+      evidence: ['Submit existing results', 'Recheck evidence without granting permissions.', 'Submit for review'],
+      check_permission: ['Ask the owner to check permissions', 'No project ID or evidence is needed.', 'Request check'],
+      cancel_check: ['Cancel this request', 'Keep the task and its original blocker.', 'Cancel request'],
+      prepare: work?.frontend ? ['Restore and hand off', 'Check the checkout and start the local frontend if needed. No upload.', 'Prepare handoff']
+        : ['Hand off to owner', 'A listening owner can claim this step.', 'Request execution'],
+      pending: ['Record unfinished work', 'Keep this step without calling a model.', 'Save progress'],
+      ready: ['Check results', 'Only valid evidence triggers review.', 'Check and review'],
+      login: ['I signed in', 'Recheck login without sharing passwords or codes.', 'Check login'],
+      clarify: ['Provide instructions', '', 'Retry with instructions'],
+      resolved: [recheck[1], '', 'Submit and resume'],
+    };
+  }
+
+  function responseFields() {
+    const zh = i18n.getLang() === 'zh';
+    const b = respondingTo.workflow.blocker;
+    const work = respondingTo.workflow.work;
+    const choice = $('blockerForm').elements.response.value;
+    const checking = choice === 'check_permission';
+    const input = checking || ['evidence', 'clarify', 'resolved', 'pending'].includes(choice) || (choice === 'ready' && !work?.artifact);
+    $('guidanceField').hidden = !input;
+    const field = $('blockerGuidance');
+    field.required = input && !checking;
+    field.disabled = !input;
+    field.setCustomValidity('');
+    const labels = {
+      advisor: ['顾问意见', 'Advisor guidance'], interrupted: ['原进程状态和已有成果', 'Previous run and results'],
+      verify: ['验收环境核对结果', 'Verification environment'], clarify: ['补充要求', 'Additional instructions'],
+      pending: ['尚未完成的原因', 'What remains to be done'],
+      check_permission: ['给主会话的说明（可选）', 'Note for the owner (optional)'],
+      evidence: ['项目内的证据文件相对路径', 'Relative evidence path'], ready: ['项目内的证据文件相对路径', 'Relative evidence path'],
+    };
+    $('guidanceLabel').textContent = (labels[choice === 'resolved' ? b.kind : choice] ||
+      ['处理结果与依据', 'Resolution and evidence'])[zh ? 0 : 1];
+    field.placeholder = ['ready', 'evidence'].includes(choice) ? 'results/summary.json'
+      : checking ? (zh ? '例如，请核对原有授权和操作方式。' : 'Ask about the existing scope or tool.')
+      : choice === 'pending' ? (zh ? '说明还需要完成的操作。' : 'Describe what remains.')
+      : choice === 'clarify' ? (zh ? '说明需要调整的要求或限制。' : 'Describe the constraints.')
+      : b.hint || (zh ? '请写明已核对的事实和证据位置。' : 'Describe the facts checked and evidence location.');
+    $('blockerHelp').hidden = !input;
+    $('blockerHelp').textContent = checking
+      ? (zh ? '仅供本机主会话领取。请勿填写密码、原件或答案。' : 'Local owner only. Omit passwords, originals and answer keys.')
+      : (zh ? '请勿填写密码、原件或答案。' : 'Omit passwords, originals and answer keys.');
+    $('blockerSubmit').disabled = !choice;
+    $('blockerSubmit').textContent = choice ? responseCopy(b, zh, work)[choice][2] : (zh ? '确认选择' : 'Confirm choice');
+  }
+
+  function openBlocker(task) {
+    const zh = i18n.getLang() === 'zh';
+    const w = task.workflow;
+    const b = w.blocker;
+    if (!b) return;
+    respondingTo = task;
+    toggleMenuBar(false);
+    $('blockerForm').reset();
+    $('blockerStep').textContent = blockerStep(task, zh);
+    $('blockerHeading').textContent = task.title;
+    $('blockerSummary').textContent = blockerSummary(task, zh);
+    const approved = b.decision === 'approve';
+    const external = w.work?.status === 'permission';
+    const check = w.work?.check;
+    $('blockerHint').textContent = external && w.wake ? (zh
+      ? '已启用自动接单。提交后会通知原 Codex 对话，请保持应用运行。核对不授予权限，也不会代你上传。'
+      : 'Auto-claim is enabled. Keep Codex open. A permission check never grants access or uploads files.')
+      : external ? (zh
+      ? '核对请求需要在线主会话接单，不会唤醒离线对话、授予权限或上传文件。'
+      : 'An online owner must claim this request. It cannot wake a closed chat, grant access or upload files.')
+      : b.scope || w.handoff?.hint || b.hint || '';
+    $('blockerHint').hidden = !$('blockerHint').textContent;
+    $('blockerEvidence').open = false;
+    $('blockerEvidence').hidden = !w.handoff?.summary && !b.decision && !(w.auto_resumed && b.kind === 'evidence');
+    $('blockerEvidenceLabel').textContent = zh ? '查看执行器原始说明' : 'View worker message';
+    $('blockerReason').textContent = check ? [w.work.detail, w.work.note, w.reason].filter(Boolean).join('\n') : w.reason;
+    $('approvalHandoff').hidden = w.wake ? !w.wake.retry : check !== 'requested' && w.state !== 'owner_wait';
+    $('handoffMessage').textContent = external ? (zh
+      ? '可复制任务编号和核对请求，发回原对话。复制不会授权或发送消息。'
+      : 'Copy a reference for the original chat. This does not approve or send anything.')
+      : (zh ? '仅在原会话未接单时使用下面的交接说明。' : 'Use this fallback only if the owner is offline.');
+    $('copyHandoff').textContent = external ? (zh ? '复制核对请求' : 'Copy request') : (zh ? '复制交接说明' : 'Copy fallback');
+    $('copyStatus').textContent = '';
+    const choices = w.work?.permission_choices || w.work?.choices || b.choices;
+    const single = choices.length === 1;
+    $('responseLabel').textContent = zh ? '处理方式' : 'Response';
+    const copy = responseCopy(b, zh, w.work);
+    if (w.wake && b.route === 'owner') copy.approve[1] = zh
+      ? '自动通知绑定的主会话。仅限本轮范围，仍需实际操作结果。'
+      : 'The bound owner will be notified. Only this scope is approved. Actual results are still required.';
+    if (w.wake && !w.work?.frontend) copy.prepare[1] = zh
+      ? '将自动通知绑定的主会话接单。' : 'The bound owner will be notified automatically.';
+    if (external) copy.prepare = zh
+      ? ['外部授权已解决，重新交接', '只检查环境并请求主会话接单。实际操作仍需通过工具审批。']
+      : ['Hand off after approval', 'Checks prerequisites and requests an owner. Tool checks still apply.'];
+    if (w.work?.status === 'login') copy.prepare = zh
+      ? ['已登录，交给主会话执行', '重新检查环境，不需要填写密码或验证码。']
+      : ['Signed in, continue execution', 'Check prerequisites without submitting credentials.'];
+    if (w.work?.artifact) copy.ready[1] = zh ? `核对 ${w.work.artifact} 中的 ${w.work.modes.join(' / ')} 运行记录，齐全后才复核。`
+      : `Check ${w.work.artifact} before review.`;
+    $('blockerResponse').innerHTML = choices.map(choice => {
+      const [label, note] = copy[choice];
+      return `<label class="response-choice"><input type="radio" name="response" value="${esc(choice)}"
+        ${choice === 'check_permission' || (single && !external && !decisions.includes(choice)) ? 'checked' : ''} required>
+        <span><strong>${esc(label)}</strong>${note ? `<small>${esc(note)}</small>` : ''}</span></label>`;
+    }).join('');
+    $('blockerCancel').textContent = approved ? (zh ? '关闭' : 'Close') : (zh ? '暂不处理' : 'Not now');
+    $('blockerError').hidden = true;
+    responseFields();
+    if (!$('blockerDialog').open) $('blockerDialog').showModal();
+    $('blockerDialog').scrollTop = 0;
+    const focusTarget = b.kind === 'approval' || external
+      ? $('blockerHeading') : $('blockerResponse').querySelector('input');
+    focusTarget.focus({ preventScroll: true });
+  }
+
+  $('copyHandoff').onclick = async () => {
+    const zh = i18n.getLang() === 'zh';
+    try {
+      const task = respondingTo;
+      const key = `[${task.workflow.linked_task || task.task_id} · ${task.workflow.run_id}]`;
+      const request = task.workflow.work?.status === 'permission'
+        ? (zh ? ' 请核对这一步被拦截的原因和所需权限。此消息不授予新权限。' : ' Check the cause and required permissions. This grants no new permissions.')
+        : (zh ? ' 请接收本轮主会话交接并核对本机授权范围。' : ' Claim this handoff and verify the approved scope locally.');
+      await navigator.clipboard.writeText(key + request);
+      $('copyStatus').textContent = zh ? '已复制，请发回原对话' : 'Copied. Send in the original chat.';
+    } catch {
+      $('copyStatus').textContent = zh ? '请手动选择上方文字复制' : 'Select and copy the text above.';
+    }
+  };
+  $('blockerResponse').onchange = responseFields;
+  $('blockerGuidance').oninput = e => e.target.setCustomValidity('');
+  $('blockerDialog').oncancel = e => { if ($('blockerForm').getAttribute('aria-busy') === 'true') e.preventDefault(); };
+  $('blockerDialog').onclose = () => {
+    $('blockerGuidance').value = '';
+    const inDetails = $('taskDetailDialog').open;
+    const root = inDetails ? $('taskDetailDialog') : responseOrigin || document;
+    const id = respondingTo?.task_id;
+    const target = Array.from(root.querySelectorAll('[data-workflow-id]'))
+      .find(b => b.dataset.workflowId === id && b.getClientRects().length);
+    (target || $(inDetails ? 'detailHeading' : 'refreshBtn')).focus({ preventScroll: true });
+    respondingTo = null;
+    responseOrigin = null;
+  };
+  $('blockerForm').onsubmit = async e => {
+    e.preventDefault();
+    const task = respondingTo;
+    const zh = i18n.getLang() === 'zh';
+    if (!task || $('blockerSubmit').disabled) return;
+    const response = e.target.elements.response.value;
+    const decision = decisions.includes(response);
+    const report = ['prepare', 'pending', 'ready', 'check_permission', 'cancel_check'].includes(response);
+    const guidance = $('blockerGuidance').disabled ? '' : $('blockerGuidance').value.trim();
+    if ($('blockerGuidance').required && !guidance) {
+      $('blockerGuidance').setCustomValidity(zh ? '请填写处理结果或补充说明' : 'Enter your response');
+      $('blockerGuidance').reportValidity();
+      return;
+    }
+    e.target.setAttribute('aria-busy', 'true');
+    const controls = Array.from(e.target.elements).filter(el => !el.disabled);
+    controls.forEach(el => { el.disabled = true; });
+    $('blockerError').hidden = true;
+    $('blockerSubmit').textContent = zh ? '提交中…' : 'Submitting…';
+    try {
+      await postWorkflow('/api/workflows/control', {
+        task_id: task.task_id, action: report ? 'report' : decision ? 'decide' : 'resume',
+        ...(report ? { outcome: response, artifact: response === 'ready' ? guidance : undefined } : { response }),
+        guidance: response === 'ready' ? '' : guidance,
+        request: task.workflow.blocker.request, revision: task.workflow.revision,
+      });
+      await refresh();
+      $('blockerDialog').close();
+      const owner = response === 'approve' && task.workflow.blocker.route === 'owner';
+      showToast(response === 'check_permission' && task.workflow.wake ? (zh ? '核对请求已登记，将自动唤醒主会话' : 'Request saved. Waking the owner.')
+        : response === 'check_permission' ? (zh ? '核对请求已登记，等待主会话接单' : 'Waiting for the owner to check permissions.')
+        : response === 'cancel_check' ? (zh ? '已取消核对，原进度保留' : 'Request cancelled. Progress kept.')
+        : response === 'prepare' ? (zh ? '正在准备执行，不会启动复核' : 'Preparing execution.')
+        : response === 'pending' ? (zh ? '进度已保存，尚未提交复核' : 'Progress saved. No review started.')
+        : owner ? (zh ? '已授权，交接请求已发出' : 'Approved. Handoff queued.')
+        : response === 'approve' ? (zh ? '已授权，当前步骤已自动排队' : 'Approved. Current step requeued.')
+        : decision ? (zh ? '已记录决定，保留当前进度' : 'Decision saved. Progress kept.')
+        : (zh ? '回复已提交，已从当前步骤重新排队' : 'Response saved. Current step requeued.'));
+    } catch (err) {
+      $('blockerError').textContent = (zh ? '提交未确认，请核对当前状态后重试。' : 'Check the task before retrying. ') + err.message;
+      $('blockerError').hidden = false;
+      $('blockerError').focus();
+    } finally {
+      controls.forEach(el => { el.disabled = false; });
+      e.target.removeAttribute('aria-busy');
+      if ($('blockerDialog').open) responseFields();
+    }
+  };
+
   document.addEventListener('click', async e => {
+    const wf = e.target.closest('[data-workflow-id]');
+    if (wf && state?.workflow_controls) {
+      const task = state.tasks.find(item => item.task_id === wf.dataset.workflowId);
+      if (!task?.workflow) return;
+      if (wf.dataset.action === 'respond') {
+        if (needsResponse(task.workflow)) {
+          responseOrigin = wf.closest('#blockerNotice, #decisionsList, #tasksList');
+          openBlocker(task);
+        }
+        return;
+      }
+      wf.disabled = true;
+      try {
+        const action = wf.dataset.action === 'withdraw'
+          ? { action: 'decide', response: 'withdraw', request: task.workflow.pending_request }
+          : { action: wf.dataset.action };
+        await postWorkflow('/api/workflows/control', { task_id: task.task_id, ...action, revision: task.workflow.revision });
+        await refresh();
+      } catch (err) { wf.disabled = false; window.alert(err.message); }
+      return;
+    }
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) {
       try { await navigator.clipboard.writeText(copyBtn.dataset.copyText); showToast(t('copied')); } catch {}
@@ -778,17 +1305,72 @@
     try { await navigator.clipboard.writeText(text); showToast(t('copied')); } catch {}
   };
 
-  $('newTaskBtn').onclick = () => $('newTaskDialog').showModal();
+  function postWorkflow(path, body) {
+    return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TriBody-Workflow': '1' },
+      body: JSON.stringify(body) });
+  }
+
+  function updateWorkflowForm() {
+    const form = $('newTaskForm');
+    const mode = $('workflowMode').value;
+    const manual = mode === 'manual';
+    const zh = i18n.getLang() === 'zh';
+    $('manualTaskFields').hidden = !manual;
+    $('workflowProjectGroup').hidden = manual;
+    form.elements.notes.required = !manual;
+    form.querySelector('button[type=submit]').textContent = manual ? t('btnSubmit') :
+      $('workflowMode').selectedOptions[0].textContent;
+    $('workflowWarning').textContent = mode === 'plan'
+      ? (zh ? '调用模型生成计划，确认后才执行。' : 'Uses a model to plan. Execution requires confirmation.')
+      : (zh ? '将调用模型、修改选定项目并运行验收命令。' : 'Starts agents, changes the selected project and runs checks.');
+  }
+  $('workflowMode').onchange = updateWorkflowForm;
+  $('newTaskBtn').onclick = () => {
+    if (state?.read_only_client) return;
+    const zh = i18n.getLang() === 'zh';
+    const projects = state?.workflow_projects || [];
+    $('workflowModeLabel').textContent = zh ? '提交方式' : 'Submission';
+    $('workflowOptions').hidden = !projects.length;
+    const modes = zh ? ['仅登记任务', '仅生成计划', '规划并执行'] : ['Record only', 'Plan only', 'Plan and run'];
+    Array.from($('workflowMode').options).forEach((o, i) => { o.textContent = modes[i]; });
+    $('workflowMode').value = 'manual';
+    $('workflowProject').replaceChildren(...projects.map(p => new Option(p, p)));
+    $('taskSubmitError').hidden = true;
+    updateWorkflowForm();
+    $('newTaskDialog').showModal();
+  };
   document.querySelectorAll('[data-close-modal]').forEach(btn => { btn.onclick = () => btn.closest('dialog').close(); });
 
   $('newTaskForm').onsubmit = async e => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    if (state?.is_demo) await api('/api/demo/toggle', { method: 'POST', body: JSON.stringify({ enabled: false }) });
-    await api('/api/tasks', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd.entries())) });
-    e.target.reset();
-    $('newTaskDialog').close();
-    await refresh();
+    const form = e.target;
+    const button = form.querySelector('button[type=submit]');
+    if (button.disabled) return;
+    button.disabled = true;
+    $('taskSubmitError').hidden = true;
+    try {
+      const fd = new FormData(form);
+      const mode = $('workflowMode').value;
+      if (mode !== 'manual') {
+        const fields = { title: fd.get('title'), brief: fd.get('notes'), project: $('workflowProject').value, mode };
+        const signature = JSON.stringify(fields);
+        if (form.lastSubmission !== signature) {
+          form.requestId = crypto.randomUUID();
+          form.lastSubmission = signature;
+        }
+        await postWorkflow('/api/workflows', { ...fields, request_id: form.requestId });
+        form.lastSubmission = null;
+      } else {
+        if (state?.is_demo) await api('/api/demo/toggle', { method: 'POST', body: JSON.stringify({ enabled: false }) });
+        await api('/api/tasks', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd.entries())) });
+      }
+      form.reset();
+      $('newTaskDialog').close();
+      await refresh();
+    } catch (err) {
+      $('taskSubmitError').textContent = err.message;
+      $('taskSubmitError').hidden = false;
+    } finally { button.disabled = false; }
   };
 
   $('quotaForm').onsubmit = async e => {

@@ -58,11 +58,11 @@ Guides: [Onboarding Protocol](docs/AGENT_START.md) · [Plan question](docs/WORKF
 
 ## How TriBody splits work
 
-| Role | Model | Responsibility |
-|---|---|---|
-| Hub | Gemini 4 Neon | Handles all user dialogue in Antigravity, sets scope and visual direction, verifies results |
-| Executor | GPT-6 Sol or GPT-6.3 Astra | Edits across files, debugs, processes data and tests. Returns ambiguous decisions to the Hub |
-| Advisor | Claude Opus | Reviews visual direction or tone, major plan forks and disputes after two revisions. Text briefs ≤3KB only. No routine coding or repository browsing |
+| Role     | Model                      | Responsibility                                                                                                                                       |
+| -------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hub      | Gemini 4 Neon              | Handles all user dialogue in Antigravity, sets scope and visual direction, verifies results                                                          |
+| Executor | GPT-6 Sol or GPT-6.3 Astra | Edits across files, debugs, processes data and tests. Returns ambiguous decisions to the Hub                                                         |
+| Advisor  | Claude Opus                | Reviews visual direction or tone, major plan forks and disputes after two revisions. Text briefs ≤3KB only. No routine coding or repository browsing |
 
 **Codex Pro gets Astra 6.3 automatically. Only Plus users choose.**
 
@@ -83,11 +83,11 @@ Since v0.5.0, **enable auto-sync once**. You can skip the sample quota commands,
 
 1. [Download and extract the latest ZIP](https://github.com/AFangTeam/TriBody-Agents/releases/latest/download/TriBody-Agents.zip). Sign in to the Antigravity CLI on the same computer and check that `agy usage --json` reports quota.
 2. Start **Live Mode** with `scripts\start.cmd` on Windows or `bash scripts/start.sh` on macOS and Linux. The server requires Python 3.10+.
-3. In the [local Cockpit](http://127.0.0.1:8765/?lang=en), select **Enable auto-sync** above the rings. The first reading takes a few seconds. TriBody remembers your choice across restarts.
+3. In the [local Cockpit](http://127.0.0.1:8765/?lang=en), select **Manage sources** above the rings and enable the channels you use. The first reading takes a few seconds. TriBody remembers your choice across restarts.
 
 Every minute, TriBody checks Gemini and the **shared Claude/GPT pool**. Each ring shows the lower remaining percentage across the five-hour and weekly windows. Active sessions light up their model’s planet automatically. A short turn may finish before model metadata appears. Missing data stays unknown.
 
-This switch covers Antigravity. Standalone Claude Code, Codex quota and handoff arcs have separate sources. [Upgrade, troubleshooting and privacy](docs/TELEMETRY_API.md#antigravity)
+Select Claude Code for a standalone subscription or the shared Claude/GPT pool for Antigravity. Codex reads its own subscription. Model activity and [linked task monitoring](docs/TELEMETRY_API.md#actual-agent-activity-explicit-session-binding) have separate controls. [Upgrade, troubleshooting and privacy](docs/TELEMETRY_API.md#antigravity)
 
 ---
 
@@ -96,14 +96,17 @@ This switch covers Antigravity. Standalone Claude Code, Codex quota and handoff 
 Screenshots use demo data.
 
 ### Full-Page Three-Body Cockpit (SVG Quota Rings + 3D Orbit + Active Tasks)
+
 ![TriBody Agents full-page dark view showing three SVG circular quota rings and the interactive 3D collaboration orbit](assets/screenshots/cockpit-dark.png)
 
 ### Zero-Permission Web-App Menu-Bar Dropdown (`M`)
+
 No macOS Accessibility permissions, no Screen Recording prompts, and no native installer required. Click the compact 3-ring status pill in the top bar (or press `M`) to drop down a menu-bar-style HUD—or pop it out at `/widget`.
 
 ![TriBody Web-App Menu-Bar Dropdown Popover showing three mini quota rings, pending decision choices, and running task charge bars](assets/screenshots/menubar-dropdown.png)
 
 ### Fullscreen 3D Orbital HUD for Secondary Monitors & iPad (`/orbit`)
+
 ![TriBody Fullscreen 3D Orbital HUD with live side quota rings](assets/screenshots/orbit-fullscreen.png)
 
 ---
@@ -118,7 +121,7 @@ Running multiple AI models side by side usually creates two headaches: burning s
 - **Interactive 3D Orbital Visualizer (`/orbit`)**: three optical-volume planets orbiting smoothly, pulsing activity rings, luminous Bezier light-stream handoffs (`Dispatch` / `Receipt` / `Consult`), and **3D orbiting Session Satellites** around each planet.
 - **Zero-Permission Menu-Bar Dropdown (`M`) & Pop-Out Widget (`/widget`)**: get the exact compact menu-bar overview inside your browser or installed Web App without granting any macOS or Windows system permissions.
 - **Supervision-First iPad / LAN Mode (`--lan --read-only-lan`)**: open the Cockpit or `/orbit` on an iPad on the same Wi-Fi to supervise progress—deliberately **without** per-agent direct-chat steering clutter.
-- **Installable PWA**: use macOS Safari *Add to Dock*, Chrome/Edge *Install App*, or iPad Safari *Add to Home Screen* to run TriBody in its own standalone window.
+- **Installable PWA**: use macOS Safari _Add to Dock_, Chrome/Edge _Install App_, or iPad Safari _Add to Home Screen_ to run TriBody in its own standalone window.
 - **Configurable Real Executor Runner (`dispatch --exec`)**: Ships a configurable command template (default `codex exec`; dry-run by default, add `--run --wait --verify-cmd` to execute without `shell=True` or credential forwarding), driving `queued → running → done_unverified → verified`, automatic SHA-256 verification, and live orbit handoff arcs.
 - **Opt-In Metadata-Only Session Collector (`collect --once / --watch`)**: Off by default; when explicitly enabled, reads only file counts and `mtime` from `~/.codex/sessions` (**never reads transcripts, never exposes local paths, never fabricates quotas**) so live planets naturally orbit real active satellites.
 - **Critical-Project Advisor Override**: For high-stakes projects you care deeply about, use `--priority critical`, `routing.must_consult_projects`, and `gate --override` so budget-saving rules never over-optimize away Advisor review (logged transparently with `override=true`).
@@ -178,6 +181,7 @@ bash scripts/start.sh
 ```
 
 Open in your browser (append `?lang=en` for English immediately):
+
 - **Full AI Cockpit Web App:** <http://127.0.0.1:8765/?lang=en>
 - **Fullscreen 3D Orbit HUD (secondary monitor / iPad):** <http://127.0.0.1:8765/orbit?lang=en>
 - **Pop-Out Mini HUD:** <http://127.0.0.1:8765/widget?lang=en>
@@ -194,16 +198,16 @@ For other providers, use the [CLI, HTTP or inbox adapters](docs/TELEMETRY_API.md
 
 ## Capability & Verification Boundary
 
-| Area | Status | Notes |
-|---|---|---|
-| Local Python 3.10+ server, CLI, routing, gate ledger & inbox collector | Built & tested | Verified via `unittest`, `scripts/verify_setup.py`, and `scripts/verify_release_install.py` (Desktop VM workflow template in [docs/desktop-vm.yml](docs/desktop-vm.yml)). |
-| Full-page Cockpit, 3D Orbit + Session Satellites, Menu-Bar Dropdown & PWA | Built & browser-verified | Verified in headless Chrome (desktop + narrow viewport, zero console/page errors). |
-| iPad / LAN read-only supervision (`--lan --read-only-lan`) | Built & tested | Localhost writes allowed, non-loopback writes blocked (`HTTP 403`) when `--read-only-lan` is enabled. |
-| Privacy & personal-rule isolation | Audited | Automated check via `scripts/privacy_audit.py`; runtime `data/` is gitignored. |
-| Windows Cloud VM Deep E2E (Server 2022 / 2025) | Verified on 4-OS CI | [.github/workflows/desktop.yml](.github/workflows/desktop.yml) passes on `windows-2022` (Python 3.11) and `windows-2025` (Python 3.13): `setup.ps1`/`setup.cmd`, unit tests, all 4 deep E2E suites in [verify_windows_e2e.py](scripts/verify_windows_e2e.py) (real `start.cmd` service lifecycle & unlocked cleanup, Chinese-path CLI without `PYTHONUTF8`, `.cmd`/`.ps1` + async executors, 4-thread NTFS inbox stress), clean ZIP install, and Playwright **Chromium + Microsoft Edge** PWA/rendering suite (alongside `macos-latest` and `ubuntu-latest`). |
-| Antigravity auto-sync | Live CLI tested on macOS | Windows CI uses synthetic account and session fixtures. Native Windows desktop accounts still need verification. |
-| Physical Windows 10/11 & live `codex` CLI integration | Pending physical device verification | All automated flows and headless Edge are verified on Windows Server VMs; real-world `codex` CLI execution and interactive Windows Defender LAN prompts remain to be confirmed on a physical Windows PC. |
-| Per-agent direct-chat steering & native OS menu-bar binaries | Intentionally excluded | Kept strictly supervision-first and zero-permission across macOS, Windows, Linux, and iPadOS. |
+| Area                                                                      | Status                               | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local Python 3.10+ server, CLI, routing, gate ledger & inbox collector    | Built & tested                       | Verified via `unittest`, `scripts/verify_setup.py`, and `scripts/verify_release_install.py` (Desktop VM workflow template in [docs/desktop-vm.yml](docs/desktop-vm.yml)).                                                                                                                                                                                                                                                                                                                                                                                     |
+| Full-page Cockpit, 3D Orbit + Session Satellites, Menu-Bar Dropdown & PWA | Built & browser-verified             | Verified in headless Chrome (desktop + narrow viewport, zero console/page errors).                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| iPad / LAN read-only supervision (`--lan --read-only-lan`)                | Built & tested                       | Localhost writes allowed, non-loopback writes blocked (`HTTP 403`) when `--read-only-lan` is enabled.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Privacy & personal-rule isolation                                         | Audited                              | Automated check via `scripts/privacy_audit.py`; runtime `data/` is gitignored.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Windows Cloud VM Deep E2E (Server 2022 / 2025)                            | Verified on 4-OS CI                  | [.github/workflows/desktop.yml](.github/workflows/desktop.yml) passes on `windows-2022` (Python 3.11) and `windows-2025` (Python 3.13): `setup.ps1`/`setup.cmd`, unit tests, all 4 deep E2E suites in [verify_windows_e2e.py](scripts/verify_windows_e2e.py) (real `start.cmd` service lifecycle & unlocked cleanup, Chinese-path CLI without `PYTHONUTF8`, `.cmd`/`.ps1` + async executors, 4-thread NTFS inbox stress), clean ZIP install, and Playwright **Chromium + Microsoft Edge** PWA/rendering suite (alongside `macos-latest` and `ubuntu-latest`). |
+| Antigravity auto-sync                                                     | Live CLI tested on macOS             | Windows CI uses synthetic account and session fixtures. Native Windows desktop accounts still need verification.                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Physical Windows 10/11 & live `codex` CLI integration                     | Pending physical device verification | All automated flows and headless Edge are verified on Windows Server VMs; real-world `codex` CLI execution and interactive Windows Defender LAN prompts remain to be confirmed on a physical Windows PC.                                                                                                                                                                                                                                                                                                                                                      |
+| Per-agent direct-chat steering & native OS menu-bar binaries              | Intentionally excluded               | Kept strictly supervision-first and zero-permission across macOS, Windows, Linux, and iPadOS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 ---
 

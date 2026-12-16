@@ -10,14 +10,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from tribody.config import resolve_data_dir, load_config
 from tribody.quota_collectors import save_claude_snapshot
+from tribody.telemetry import sources
 
 
 def main():
     raw = sys.stdin.buffer.read()
     data_dir = resolve_data_dir()
     try:
-        cfg = load_config(data_dir).get('collectors', {}).get('quotas', {})
-        if cfg.get('enabled') and cfg.get('claude', True):
+        if sources(load_config(data_dir))['advisor'] == 'claude_code':
             save_claude_snapshot(data_dir, json.loads(raw))
     except (ValueError, OSError, TypeError, AttributeError):
         pass

@@ -56,11 +56,11 @@
 
 ## 怎么分工
 
-| 角色 | 模型 | 负责什么 |
-|---|---|---|
-| 中枢 | Gemini 4 Neon | 在 Antigravity 和你对话，定目标、禁区和审美，验收结果 |
-| 执行 | GPT-6 Sol 或 GPT-6.3 Astra | 跨文件改动、调试、数据处理和测试，遇到歧义交回中枢 |
-| 顾问 | Claude Opus | 只审视觉与语气、重大方案分叉、两轮返工后的争议。只收 ≤3KB 文字简报，不做常规开发或翻仓库 |
+| 角色 | 模型                       | 负责什么                                                                                 |
+| ---- | -------------------------- | ---------------------------------------------------------------------------------------- |
+| 中枢 | Gemini 4 Neon              | 在 Antigravity 和你对话，定目标、禁区和审美，验收结果                                    |
+| 执行 | GPT-6 Sol 或 GPT-6.3 Astra | 跨文件改动、调试、数据处理和测试，遇到歧义交回中枢                                       |
+| 顾问 | Claude Opus                | 只审视觉与语气、重大方案分叉、两轮返工后的争议。只收 ≤3KB 文字简报，不做常规开发或翻仓库 |
 
 **Codex Pro 自动选 Astra 6.3。Plus 才需二选一。**
 
@@ -81,11 +81,11 @@
 
 1. [下载并解压最新版](https://github.com/AFangTeam/TriBody-Agents/releases/latest/download/TriBody-Agents.zip)。在运行 Antigravity 的电脑上登录 `agy`，用 `agy usage --json` 确认能查到额度。
 2. 启动**实盘**。Windows 双击 `scripts\start.cmd`，macOS / Linux 运行 `bash scripts/start.sh`。首次使用需安装 Python 3.10+。
-3. 在[本机监工台](http://127.0.0.1:8765/)的额度环上方点 **开启自动采集**。首次查询需要几秒。以后启动实盘就会自动同步。
+3. 在[本机监工台](http://127.0.0.1:8765/)的额度环上方点 **管理采集**，分别启用所需渠道并保存。首次查询需要几秒。以后启动实盘就会自动同步。
 
 每分钟查询 Gemini 和 **Claude/GPT 共享池**，额度环取 5 小时和周额度中余量较低的一项。星球依据本机正在运行的会话和当前模型亮起，结束后回到空闲，无需安装 hook。很短的请求可能在模型信息可读前结束。读不到时显示未知。
 
-此开关只接入 Antigravity。独立 Claude Code、Codex 额度和跨模型派单连线另有数据源。[升级、排查和隐私说明](docs/TELEMETRY_API.md#antigravity)
+Claude 可选独立 Claude Code 状态栏或 Antigravity 共享池，Codex 使用本机独立订阅。模型忙闲和已绑定的 Paseo 任务追踪可分别启用。[升级、排查和隐私说明](docs/TELEMETRY_API.md#antigravity)
 
 ---
 
@@ -94,14 +94,17 @@
 以下为演示数据。
 
 ### 大页面三体监工台（SVG 圆形额度环 + 3D 星盘 + 正在分发的任务）
+
 ![TriBody 三体 Agent 监工台大页面暗色界面，展示三体圆形额度环与 3D 协同星盘](assets/screenshots/cockpit-dark.png)
 
 ### 网页版「仿菜单栏下拉窗」（按 `M` 一键展开，免系统权限）
+
 无需安装原生 Mac/Windows 客户端，无需申请辅助功能或录屏权限。点击顶栏三环胶囊（或按 `M`）即可展开与桌面菜单栏同款的紧凑下拉面板，也支持在 `/widget` 独立弹出。
 
 ![TriBody 网页版仿菜单栏下拉面板，展示迷你三环额度、待拍板事项与运行中任务电量条](assets/screenshots/menubar-dropdown.png)
 
 ### 副屏与 iPad 全屏 3D 星盘 HUD（`/orbit`）
+
 ![TriBody 全屏 3D 协同星盘与右侧实时额度环](assets/screenshots/orbit-fullscreen.png)
 
 ---
@@ -130,6 +133,8 @@
 ---
 
 ## 手动快速启动（零第三方依赖）
+
+如需写完需求后自动规划、派单并验收，请看[后台工作流配置与使用](docs/WORKFLOWS.md)。默认启动只开放普通任务登记，已有任务不会自动执行。
 
 基础监工台仅需 **Python 3.10+**（纯标准库 + 零构建浏览器 Canvas/SVG），支持 macOS、Linux、Windows 与 iPad 浏览器。
 
@@ -176,6 +181,7 @@ bash scripts/start.sh
 ```
 
 在浏览器打开：
+
 - **大页面 AI 监工台网页 App：** <http://127.0.0.1:8765/>
 - **副屏 / iPad 全屏 3D 星盘 HUD：** <http://127.0.0.1:8765/orbit>
 - **独立弹出小窗：** <http://127.0.0.1:8765/widget>
@@ -192,16 +198,16 @@ bash scripts/start.sh
 
 ## 能力与验证边界
 
-| 模块 | 状态 | 说明 |
-|---|---|---|
-| 本地 Python 3.10+ 服务、CLI、动态路由、关口账本与投递箱采集 | 已实现并通过测试 | 通过 `unittest`、`scripts/verify_setup.py` 与 `scripts/verify_release_install.py` 验证（多平台 VM 模板见 [docs/desktop-vm.yml](docs/desktop-vm.yml)）。 |
-| 大页面监工台、3D 星盘与卫星、仿菜单栏下拉与 PWA | 已实现并通过真实浏览器验证 | 无头 Chrome 桌面 + 窄屏 8 项验收零报错，纯原生 HTML/CSS/Canvas/SVG，零 CDN 依赖。 |
-| iPad / 局域网只读监工（`--lan --read-only-lan`） | 已实现并通过测试 | 开启只读后远端可自由监工，写操作统一返回 `HTTP 403`。 |
-| 隐私与个人规则隔离 | 已通过自动审计 | 内置 `scripts/privacy_audit.py` 自动扫描；本地 `data/` 默认忽略不提交。 |
-| Windows 云端 VM 深度全链路实测（Server 2022 / 2025） | 已通过 4 平台 CI 深度实测 | 已启用 [.github/workflows/desktop.yml](.github/workflows/desktop.yml)，在 `windows-2022`（Python 3.11）与 `windows-2025`（Python 3.13）实跑通过：`setup.ps1`/`setup.cmd`、单元测试、[verify_windows_e2e.py](scripts/verify_windows_e2e.py) 4 项深度 E2E（真实 `start.cmd` 启停与无锁删目录、无 `PYTHONUTF8` 中文路径 CLI 全流程、`.cmd`/`.ps1` 执行器与异步无锁、NTFS 4 线程并发投递箱）、ZIP 干净安装及 Playwright **Chromium + Microsoft Edge** 渲染/PWA 验收（同矩阵覆盖 `macos-latest` 与 `ubuntu-latest`）。 |
-| Antigravity 自动采集 | macOS 已联调真实 CLI | Windows CI 使用模拟额度与会话记录，Windows 桌面真实账号待实测。 |
-| 物理 Windows 10/11 桌面真机与真实 `codex` CLI 联调 | 待用户真机验收 | 云端 Server VM 已跑通全部自动化与真实 Edge 链路；本机真实 `codex` CLI 交互与物理机 Windows Defender 局域网弹窗仍待物理机实测确认。 |
-| 单 Agent 直聊面板与原生桌面菜单栏程序 | 刻意不包含 | 专注零权限网页 App 与纯监工体验，不向 Mac/Windows 申请额外系统权限。 |
+| 模块                                                        | 状态                       | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 本地 Python 3.10+ 服务、CLI、动态路由、关口账本与投递箱采集 | 已实现并通过测试           | 通过 `unittest`、`scripts/verify_setup.py` 与 `scripts/verify_release_install.py` 验证（多平台 VM 模板见 [docs/desktop-vm.yml](docs/desktop-vm.yml)）。                                                                                                                                                                                                                                                                                                                                                           |
+| 大页面监工台、3D 星盘与卫星、仿菜单栏下拉与 PWA             | 已实现并通过真实浏览器验证 | 无头 Chrome 桌面 + 窄屏 8 项验收零报错，纯原生 HTML/CSS/Canvas/SVG，零 CDN 依赖。                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| iPad / 局域网只读监工（`--lan --read-only-lan`）            | 已实现并通过测试           | 开启只读后远端可自由监工，写操作统一返回 `HTTP 403`。                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| 隐私与个人规则隔离                                          | 已通过自动审计             | 内置 `scripts/privacy_audit.py` 自动扫描；本地 `data/` 默认忽略不提交。                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Windows 云端 VM 深度全链路实测（Server 2022 / 2025）        | 已通过 4 平台 CI 深度实测  | 已启用 [.github/workflows/desktop.yml](.github/workflows/desktop.yml)，在 `windows-2022`（Python 3.11）与 `windows-2025`（Python 3.13）实跑通过：`setup.ps1`/`setup.cmd`、单元测试、[verify_windows_e2e.py](scripts/verify_windows_e2e.py) 4 项深度 E2E（真实 `start.cmd` 启停与无锁删目录、无 `PYTHONUTF8` 中文路径 CLI 全流程、`.cmd`/`.ps1` 执行器与异步无锁、NTFS 4 线程并发投递箱）、ZIP 干净安装及 Playwright **Chromium + Microsoft Edge** 渲染/PWA 验收（同矩阵覆盖 `macos-latest` 与 `ubuntu-latest`）。 |
+| Antigravity 自动采集                                        | macOS 已联调真实 CLI       | Windows CI 使用模拟额度与会话记录，Windows 桌面真实账号待实测。                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 物理 Windows 10/11 桌面真机与真实 `codex` CLI 联调          | 待用户真机验收             | 云端 Server VM 已跑通全部自动化与真实 Edge 链路；本机真实 `codex` CLI 交互与物理机 Windows Defender 局域网弹窗仍待物理机实测确认。                                                                                                                                                                                                                                                                                                                                                                                |
+| 单 Agent 直聊面板与原生桌面菜单栏程序                       | 刻意不包含                 | 专注零权限网页 App 与纯监工体验，不向 Mac/Windows 申请额外系统权限。                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 ---
 

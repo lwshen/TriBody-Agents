@@ -103,12 +103,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         }
     },
     "collectors": {
+        "activity": {"enabled": False, "interval_seconds": 10, "stale_after_seconds": 45},
         "quotas": {
             "enabled": False,
             "interval_seconds": 300,
             "codex": True,
             "antigravity": True,
-            "antigravity_group": "Gemini Models",
+            "claude_source": "claude_code",
             "claude": True,
         },
         "antigravity": {"enabled": False},

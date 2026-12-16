@@ -54,21 +54,32 @@ def _check_antigravity(page, base):
     snapshot.update(antigravity=ag, can_configure_antigravity=True)
     nodes = {n["id"]: n for n in snapshot["orbit"]["nodes"]}
     changes = []
+    telemetry = snapshot["telemetry"]
+    initial = dict(telemetry["settings"])
 
     def toggle(route):
         req = route.request
         changes.append((req.method, req.headers.get("x-tribody-local"), req.post_data_json))
-        ag.update(enabled=req.post_data_json["enabled"], quota_status="ok", activity_status="ok")
+        settings = req.post_data_json
+        telemetry["settings"] = settings
+        telemetry["channels"]["hub"].update(source="gemini" if settings["gemini"] else "manual", status="ok")
+        telemetry["channels"]["advisor"].update(source=settings["claude_source"] if settings["claude"] else "manual",
+                                                 status="ok")
+        ag.update(enabled=settings["models"], quota_status="ok", activity_status="ok")
         nodes["hub"].update(activity="idle", source="agy_usage", pool="gemini", window="7d", remaining_pct=23)
         nodes["advisor"].update(activity="running", source="agy_usage", pool="claude_gpt", window="5h",
                                 remaining_pct=0, active=True, concurrent=1)
         route.fulfill(json={"ok": True})
 
     page.route("**/api/state*", lambda route: route.fulfill(json=snapshot))
-    page.route("**/api/antigravity", toggle)
+    page.route("**/api/collectors", toggle)
     page.goto(base + "/?lang=zh")
     page.click("#agyToggle")
-    page.wait_for_selector('#agyToggle[aria-pressed="true"]')
+    for name in ("gemini", "claude", "models"):
+        page.check(f"#collectorForm [name={name}]")
+    page.select_option("#collectorForm [name=claude_source]", "claude_gpt")
+    page.click("#saveCollectors")
+    page.wait_for_selector("#quotaGrid:has-text('Claude/GPT')")
     assert "Claude/GPT 共享" in page.locator("#quotaGrid").inner_text()
     assert "空闲" in page.locator("#quotaGrid").inner_text()
     assert "运行中" in page.locator("#quotaGrid").inner_text()
@@ -80,15 +91,21 @@ def _check_antigravity(page, base):
     page.wait_for_selector("#agyStatus:has-text('Quotas synced')")
     ag.update(quota_status="missing_cli", activity_status="partial", unattributed=1)
     for key in ag["roles"]:
+        telemetry["channels"][key]["status"] = "missing_cli"
         nodes[key].update(remaining_pct=None, activity="unknown", active=False, concurrent=0)
     page.click("#refreshBtn")
-    page.wait_for_selector("#agyStatus:has-text('PATH')")
+    page.wait_for_selector("#quotaGrid:has-text('PATH')")
     assert "Unidentified model" in page.locator("#agyStatus").inner_text()
     assert page.locator('[data-activity="unknown"]').count() == 2
     assert page.locator("#quotaGrid .ring-center").all_text_contents() == ["—", "—", "—"]
     page.click("#agyToggle")
-    page.wait_for_selector('#agyToggle[aria-pressed="false"]')
-    assert changes == [("POST", "1", {"enabled": enabled}) for enabled in (True, False)]
+    for name in ("gemini", "claude", "models"):
+        page.uncheck(f"#collectorForm [name={name}]")
+    page.select_option("#collectorForm [name=claude_source]", "claude_code")
+    page.click("#saveCollectors")
+    page.wait_for_selector("#agyStatus:has-text('Quota sync off')")
+    selected = dict(initial, gemini=True, claude=True, models=True, claude_source="claude_gpt")
+    assert changes == [("POST", "1", selected), ("POST", "1", initial)]
     snapshot["can_configure_antigravity"] = False
     page.click("#refreshBtn")
     page.wait_for_selector("#agyToggle", state="hidden")
