@@ -128,6 +128,8 @@
         const b = document.createElement('button');
         b.type = 'button';
         b.dataset.node = id;
+        // Never tween a label through another one when it switches sides.
+        b.style.transition = 'none';
         b.style.setProperty('--node-color', m.color);
         b.innerHTML = `<strong>${esc(m.name)}</strong><small>${esc(m.provider)}</small>`;
         b.onclick = () => choose(id);
@@ -676,21 +678,38 @@
           flushBucket(buckets[i + 1], isDark);
         }
 
-        // Update floating HTML labels using cached sizes (zero layout reflow!)
-        for (let i = 0; i < points.length; i++) {
-          const p = points[i];
-          const b = nodeButtons[p.id];
-          const sz = nodeSizes[p.id] || { w: 96, h: 40 };
-          const lw = sz.w;
-          const lh = sz.h;
-          let lx = p.id === 'hub' ? p.x - p.r - lw - 14 : p.x + p.r + 14;
-          let ly = p.y - lh / 2;
-          if (lx < 8 || lx + lw > w - 8) {
-            lx = p.x - lw / 2;
-            ly = p.id === 'hub' ? p.y + p.r + 10 : p.y - p.r - lh - 10;
+        // Lay out fixed bodies first, then the moving one. Use cached sizes only.
+        const placed = [];
+        for (const id of ['hub', 'advisor', 'executor']) {
+          const p = points.find(point => point.id === id);
+          const b = nodeButtons[id];
+          const { w: lw, h: lh } = nodeSizes[id];
+          const left = p.x - p.r - lw - 14;
+          const right = p.x + p.r + 14;
+          const sideY = p.y - lh / 2;
+          const centerX = p.x - lw / 2;
+          const below = p.y + p.r + 10;
+          const above = p.y - p.r - lh - 10;
+          const hub = id === 'hub';
+          const candidates = [
+            [hub ? left : right, sideY], [hub ? right : left, sideY],
+            [centerX, hub ? below : above], [centerX, hub ? above : below],
+          ];
+          // A narrow stage may require stacking above/below an earlier label.
+          for (const box of placed) candidates.push([centerX, box.y - lh - 6], [centerX, box.bottom + 6]);
+          let tx = 8, ty = 8, best = Infinity;
+          for (const [cx, cy] of candidates) {
+            const x = Math.round(Math.max(8, Math.min(w - lw - 8, cx)) * 2) / 2;
+            const y = Math.round(Math.max(8, Math.min(h - lh - 40, cy)) * 2) / 2;
+            const collision = placed.some(box => x < box.right + 5 && x + lw + 5 > box.x
+              && y < box.bottom + 5 && y + lh + 5 > box.y);
+            const covers = points.some(q => x < q.x + q.r && x + lw > q.x - q.r
+              && y < q.y + q.r && y + lh > q.y - q.r);
+            const score = (collision ? 2 : 0) + (covers ? 1 : 0);
+            if (score < best) { tx = x; ty = y; best = score; }
+            if (!score) break;
           }
-          const tx = Math.round(Math.max(8, Math.min(w - lw - 8, lx)) * 2) / 2;
-          const ty = Math.round(Math.max(8, Math.min(h - lh - 8, ly)) * 2) / 2;
+          placed.push({ x: tx, y: ty, right: tx + lw, bottom: ty + lh });
           const zi = String(Math.round(100 - p.z * 10));
           const prevPos = lastNodePos[p.id];
           if (tx !== prevPos.tx || ty !== prevPos.ty) {
@@ -761,6 +780,8 @@
         const burn = typeof n.burn_rate_pct_per_h === 'number' ? `${n.burn_rate_pct_per_h.toFixed(1)}%/h` : '—';
         const eta = typeof n.eta_minutes === 'number' ? (n.eta_minutes >= 60 ? `${(n.eta_minutes / 60).toFixed(1)}h` : `${n.eta_minutes}m`) : '—';
         const pKey = { normal: 'pressureNormal', warning: 'pressureWarning', critical: 'pressureCritical' }[n.pressure] || 'pressureUnknown';
+        const activity = i18n.activityLabel(n);
+        const pool = i18n.quotaPool(n);
         const satsHtml = n.satellites?.length
           ? `<ul>${n.satellites.map(s => `<li><strong>${esc(s.id)}</strong> · ${esc(s.label)}</li>`).join('')}</ul>`
           : `<p class="empty-note">${t('orbitNoSat')}</p>`;
@@ -773,10 +794,11 @@
           </div>
           <dl>
             <div><dt>${t('remaining')}</dt><dd>${pct}</dd></div>
-            <div><dt>${t('burnRate')}</dt><dd>${burn}</dd></div>
-            <div><dt>${t('eta')}</dt><dd>${eta}</dd></div>
-            <div><dt>${t('satellites')}</dt><dd>${n.concurrent ?? 0}</dd></div>
+            <div><dt>${t(activity ? 'agyActivity' : 'burnRate')}</dt><dd>${activity || burn}</dd></div>
+            <div><dt>${t(activity ? 'agyWindow' : 'eta')}</dt><dd>${activity ? esc(i18n.quotaWindow(n)) : eta}</dd></div>
+            <div><dt>${t('satellites')}</dt><dd>${i18n.sessionCount(n)}</dd></div>
           </dl>
+          ${pool ? `<p class="empty-note">agy · ${esc(pool)}</p>` : ''}
           <div class="orbit-sats">
             <h3>${t('orbitSatHeading')}</h3>
             ${satsHtml}
@@ -824,8 +846,9 @@
           const b = nodeButtons[id];
           b.style.setProperty('--node-color', m.color);
           const n = state?.nodes?.find(item => item.id === id);
+          const activity = i18n.activityLabel(n);
           const satCount = n?.concurrent ? ` · ${n.concurrent}` : '';
-          const nextHtml = `<strong>${esc(m.name)}${m.provider ? ` · ${esc(m.provider)}` : ''}</strong><small>${esc(lang === 'zh' ? m.role_zh : m.role_en)}${satCount}</small>`;
+          const nextHtml = `<strong>${esc(m.name)}${m.provider ? ` · ${esc(m.provider)}` : ''}</strong><small>${esc(activity || (lang === 'zh' ? m.role_zh : m.role_en))}${satCount}</small>`;
           if (nextHtml !== lastButtonHtml[id]) {
             b.innerHTML = nextHtml;
             lastButtonHtml[id] = nextHtml;

@@ -31,6 +31,30 @@
       statusOffline: 'Offline · cached',
       readOnlyBadge: 'Read-Only LAN',
       quotaSection: 'Three-Body Quotas & Burn Rate',
+      agyEnable: 'Enable auto-sync',
+      agyDisable: 'Disable auto-sync',
+      agyIntro: 'Use agy usage for Gemini and shared Claude/GPT quotas. Check local status and model metadata without reading chats or installing hooks.',
+      agyLocal: 'Auto-sync is off. Enable it on the computer running TriBody.',
+      agyError: 'Could not change auto-sync. Refresh and try again on localhost.',
+      agyQuotaOk: 'Quotas synced',
+      agyQuotaPartial: 'Some quotas unavailable',
+      agyQuotaPending: 'Checking quotas…',
+      agyMissing: 'Install the agy CLI and add it to PATH',
+      agyTimeout: 'Quota check timed out',
+      agyCliError: 'Check your agy login and run agy usage --json',
+      agyInvalid: 'Unrecognized response from agy usage --json',
+      agyQuotaUnavailable: 'Quotas unavailable',
+      agyUnmapped: 'Assign Gemini or Claude in Setup & Rules',
+      agyActivityOk: 'Activity synced',
+      agyActivityPending: 'Checking activity…',
+      agyActivityUnavailable: 'Session index unavailable',
+      agyActivityPartial: 'Some activity unknown',
+      agyUnattributed: 'Unidentified model in {n} session(s)',
+      agyActivity: 'Antigravity',
+      agyWindow: 'Quota window',
+      agyIdle: 'Idle',
+      agyShared: 'Shared Claude/GPT',
+      agyUpdated: 'Synced {time} ago',
       remaining: 'Remaining',
       burnRate: 'Burn / hr',
       eta: 'ETA',
@@ -40,7 +64,7 @@
       satellites: 'Sessions',
       unknown: 'Unknown',
       unconfigured: 'Not configured',
-      calibrateBtn: 'Calibrate',
+      calibrateBtn: 'Set manually',
       decisionsHeading: 'Pending Decisions',
       decisionsEmpty: 'No pending human approvals. Everything is flowing smoothly.',
       recommended: 'Recommended',
@@ -150,7 +174,7 @@
       markReview: 'Verify',
       markRework: 'Rework',
       inspectBtn: 'Details',
-      starterPrompt: `Install https://github.com/AFangTeam/TriBody-Agents on this machine. Read README.en.md, docs/AGENT_START.md, and docs/WORKFLOW_INTERVIEW.md first.\n\nIMPORTANT: Do NOT write my configuration or agent rules yet. Start with Phase 1 (Workflow Discovery Interview): ask me about the AI models/tools I actually use, my daily work types, my quota or context pain points, and what actions require my approval. Then analyze my answers using the five TriBody orchestration principles, propose a tailored setup, and only after I confirm, generate my local config, launch the Cockpit + 3D Orbit Web App, and run scripts/verify_setup.py.`,
+      starterPrompt: `Set up TriBody Agents on this computer using the onboarding guide at https://github.com/AFangTeam/TriBody-Agents`,
     },
     zh: {
       brand: 'TriBody 三体',
@@ -177,6 +201,30 @@
       statusOffline: '离线 · 缓存',
       readOnlyBadge: '局域网只读监工',
       quotaSection: '三体剩余额度与燃烧速度',
+      agyEnable: '开启自动采集',
+      agyDisable: '关闭自动采集',
+      agyIntro: '用 agy usage 同步 Gemini 额度和 Claude/GPT 共享额度。本机读取模型和忙闲状态，不读对话，无需配置 Hook。',
+      agyLocal: '自动采集未开启。可在运行监工台的电脑上开启。',
+      agyError: '自动采集设置未保存，请在本机刷新后重试。',
+      agyQuotaOk: '额度已同步',
+      agyQuotaPartial: '部分额度未知',
+      agyQuotaPending: '正在读取额度…',
+      agyMissing: '未找到 agy，请安装并加入 PATH',
+      agyTimeout: '额度查询超时',
+      agyCliError: '请检查 agy 登录状态并运行 agy usage --json',
+      agyInvalid: '无法识别 agy usage --json 的返回结果',
+      agyQuotaUnavailable: '额度暂不可用',
+      agyUnmapped: '请在「上手与规则」中指定 Gemini 或 Claude',
+      agyActivityOk: '会话状态已同步',
+      agyActivityPending: '正在读取会话…',
+      agyActivityUnavailable: '无法读取本机会话索引',
+      agyActivityPartial: '部分会话状态未知',
+      agyUnattributed: '{n} 个会话的模型未知',
+      agyActivity: 'Antigravity',
+      agyWindow: '额度周期',
+      agyIdle: '空闲',
+      agyShared: 'Claude/GPT 共享',
+      agyUpdated: '{time} 前同步',
       remaining: '剩余额度',
       burnRate: '燃烧 / 小时',
       eta: '预计续航',
@@ -186,7 +234,7 @@
       satellites: '活跃会话',
       unknown: '未知',
       unconfigured: '未配置',
-      calibrateBtn: '校准额度',
+      calibrateBtn: '手动校准',
       decisionsHeading: '等你拍板',
       decisionsEmpty: '当前没有需要人工拍板的事项，三体顺畅运行中。',
       recommended: '推荐',
@@ -296,7 +344,7 @@
       markReview: '转验收',
       markRework: '返工',
       inspectBtn: '详情',
-      starterPrompt: `请在这台电脑上安装 https://github.com/AFangTeam/TriBody-Agents 。先阅读 README.md、docs/AGENT_START.md 和 docs/WORKFLOW_INTERVIEW.md。\n\n重要：先不要直接写我的配置文件或 Agent 规则。请先进入第一阶段（工作流访谈）：先向我了解我实际在用的模型/工具、日常任务类型、额度或上下文痛点，以及哪些操作必须经我确认；然后结合 TriBody 五大协同原则帮我分析并给出定制建议；等我确认后，再生成本地配置、启动监工台与 3D 星盘网页 App，并运行 scripts/verify_setup.py 完成自检。`,
+      starterPrompt: `请按 https://github.com/AFangTeam/TriBody-Agents 的引导在这台电脑上配置三体多 Agent 系统。`,
     },
   };
 
@@ -339,5 +387,23 @@
     return dict[lang]?.[key] ?? dict.en[key] ?? key;
   }
 
-  window.TriBodyI18n = { getLang, setLang, t, dict };
+  function activityLabel(node) {
+    if (!node?.activity) return '';
+    return t(node.activity === 'running' ? 'statusInProgress' : node.activity === 'idle' ? 'agyIdle' : 'unknown');
+  }
+
+  function quotaPool(node) {
+    if (node.source !== 'agy_usage') return '';
+    return node.pool === 'claude_gpt' ? t('agyShared') : node.pool === 'gemini' ? 'Gemini' : '';
+  }
+
+  function quotaWindow(node) {
+    return node.window && node.window !== 'unknown' ? node.window : t('unknown');
+  }
+
+  function sessionCount(node) {
+    return node.activity === 'unknown' && !node.concurrent ? '—' : node.concurrent ?? 0;
+  }
+
+  window.TriBodyI18n = { getLang, setLang, t, dict, activityLabel, quotaPool, quotaWindow, sessionCount };
 })();

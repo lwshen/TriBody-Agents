@@ -4,7 +4,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
-import os
 from pathlib import Path
 import queue
 import subprocess
@@ -12,6 +11,8 @@ import threading
 import time
 from typing import Any
 
+from . import antigravity
+from .telemetry import agy_roles, sources
 from .config import _atomic_write_json
 from .store import TriBodyStore, utc_now
 
@@ -50,20 +51,6 @@ def codex_windows(payload: dict) -> list[dict]:
         item = window(label, 100-used if used is not None else None, data.get('resetsAt'))
         if item:
             result.append(item)
-    return result
-
-
-def antigravity_windows(payload: dict, group_name: str = 'Gemini Models') -> list[dict]:
-    result = []
-    for group in payload.get('command', {}).get('data', {}).get('groups', []):
-        if group.get('name') != group_name:
-            continue
-        for bucket in group.get('buckets', []):
-            fraction = bucket.get('remaining_fraction')
-            remaining = fraction * 100 if isinstance(fraction, (int, float)) and not isinstance(fraction, bool) else None
-            item = window(str(bucket.get('window', 'unknown'))[:40], remaining, bucket.get('reset_time'))
-            if item:
-                result.append(item)
     return result
 
 
@@ -128,13 +115,6 @@ def read_codex(timeout: float = 30) -> dict:
         proc.stdout.close()
 
 
-def read_antigravity(timeout: float = 30) -> dict:
-    proc = subprocess.run(['agy','usage','--json'], capture_output=True, text=True, timeout=timeout)
-    if proc.returncode:
-        raise RuntimeError('antigravity_unavailable')
-    return json.loads(proc.stdout)
-
-
 def save_claude_snapshot(data_dir: Path, payload: dict) -> bool:
     windows = claude_windows(payload)
     if not windows:
@@ -160,13 +140,16 @@ class QuotaCollector:
         if not valid:
             return False
         chosen = min(valid, key=lambda w:w['remaining_pct'])
-        self.store.set_quota(role, **chosen, source=source, observed_at=observed_at, windows=valid)
+        self.store.set_quota(role, **chosen, source=source, observed_at=observed_at, windows=valid, collected=True)
         return True
 
     def refresh_claude(self):
-        cfg = self.config()
+        config = self.store.get_config()
+        cfg = config.get('collectors', {}).get('quotas', {})
         if not cfg.get('enabled') or not cfg.get('claude', True):
             return 'disabled'
+        if sources(config)['advisor'] != 'claude_code':
+            return 'managed_by_antigravity'
         with self.lock:
             try:
                 snapshot = json.loads((self.store.data_dir/'claude-quota.json').read_text())
@@ -177,54 +160,69 @@ class QuotaCollector:
                 if age < -60 or age > self.store.get_config()['routing']['quota_stale_after_seconds']:
                     return 'stale'
                 current = self.store.get_quotas()['advisor']
-                if current.get('synced_at') == observed:
+                if (current.get('source') == 'auto:claude-statusline' and current.get('synced_at') == observed
+                        and current.get('windows') == snapshot.get('windows')):
                     return 'ok'
                 return 'ok' if self.apply('advisor', snapshot.get('windows', []), 'auto:claude-statusline', observed) else 'invalid_data'
             except FileNotFoundError:
                 return 'waiting_for_claude'
-            except (ValueError, OSError, TypeError, KeyError):
+            except (ValueError, OSError, TypeError, KeyError, AttributeError):
                 return 'invalid_data'
 
-    def collect(self):
-        cfg = self.config()
-        if not cfg.get('enabled'):
-            return {'enabled':False}
-        report = {'enabled':True, 'checked_at':utc_now(), 'providers':{}}
-        for provider, role, reader, parser in (
-            ('codex','executor',read_codex,codex_windows),
-            ('antigravity','hub',read_antigravity,lambda data:antigravity_windows(data, cfg.get('antigravity_group','Gemini Models'))),
-        ):
-            if not cfg.get(provider, True):
-                report['providers'][provider] = 'disabled'
-                continue
+    def collect(self, *, background=None):
+        config = self.store.get_config()
+        active = sources(config)
+        if not any(src != 'manual' for src in active.values()):
+            return {'enabled': False}
+        providers = {'antigravity': 'disabled', 'codex': 'disabled'}
+        report = {'enabled': True, 'checked_at': utc_now(), 'providers': providers}
+        if agy_roles(config):
+            if background is None:
+                result = antigravity.poll_usage(config)
+                _atomic_write_json(self.store.data_dir / antigravity.CACHE, result)
+                providers['antigravity'] = result['status']
+            else:
+                providers['antigravity'] = 'managed_by_antigravity'
+        if active['executor'] == 'codex':
             try:
-                windows = parser(reader(timeout=30))
+                windows = codex_windows(read_codex(timeout=30))
                 with self.lock:
-                    ok = self.apply(role, windows, 'auto:'+provider)
-                report['providers'][provider] = 'ok' if ok else 'no_quota_data'
+                    if background is not None and background.is_set():
+                        return report
+                    ok = self.apply('executor', windows, 'auto:codex')
+                providers['codex'] = 'ok' if ok else 'no_quota_data'
             except (TimeoutError, subprocess.TimeoutExpired):
-                report['providers'][provider] = 'timeout'
+                providers['codex'] = 'timeout'
             except FileNotFoundError:
-                report['providers'][provider] = 'cli_not_found'
+                providers['codex'] = 'cli_not_found'
             except Exception:
-                # Do not expose arbitrary provider errors, auth data or stdout.
-                report['providers'][provider] = 'unavailable'
-        report['providers']['claude'] = self.refresh_claude()
-        _atomic_write_json(self.store.data_dir/'quota-collection.json', report)
+                providers['codex'] = 'unavailable'
+        with self.lock:
+            if background is None or not background.is_set():
+                providers['claude'] = self.refresh_claude()
+                _atomic_write_json(self.store.data_dir / 'quota-collection.json', report)
         return report
 
-    def start(self):
-        if not self.config().get('enabled') or self.thread:
-            return
-        def loop():
-            while not self.stop_event.is_set():
-                try:
-                    self.collect()
-                except Exception:
-                    pass
-                self.stop_event.wait(max(60, int(self.config().get('interval_seconds',300))))
-        self.thread = threading.Thread(target=loop, name='tribody-quotas', daemon=True)
-        self.thread.start()
+    def configure(self, config, demo):
+        run = not demo and sources(config)['executor'] == 'codex'
+        with self.lock:
+            if not run:
+                self.stop()
+                return
+            if self.thread and self.thread.is_alive():
+                return
+            self.stop_event = stop = threading.Event()
+            def loop():
+                while not stop.is_set():
+                    try:
+                        self.collect(background=stop)
+                    except (OSError, ValueError):
+                        pass
+                    stop.wait(max(60, int(self.config().get('interval_seconds', 300))))
+            self.thread = threading.Thread(target=loop, name='tribody-quotas', daemon=True)
+            self.thread.start()
 
     def stop(self):
-        self.stop_event.set()
+        with self.lock:
+            self.stop_event.set()
+            self.thread = None

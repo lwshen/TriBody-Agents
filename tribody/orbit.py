@@ -29,6 +29,8 @@ def project_orbit(snapshot: dict[str, Any]) -> dict[str, Any]:
     dispatches = snapshot.get("dispatches", [])
     is_demo = bool(snapshot.get("is_demo", False))
 
+    auto = snapshot.get("antigravity", {})
+    bound = snapshot.get("task_activity", {})
     nodes: list[dict[str, Any]] = []
     for role_id in ROLE_IDS:
         rc = roles_cfg.get(role_id, {})
@@ -36,10 +38,16 @@ def project_orbit(snapshot: dict[str, Any]) -> dict[str, Any]:
         remaining = q.get("remaining_pct")
         known = isinstance(remaining, (int, float)) and not isinstance(remaining, bool)
 
-        # Collect active satellites from observed running sessions + in-progress tasks
+        # A task card can stay open for days. When tracking a provider directly,
+        # only its confirmed running sessions drive that planet's activity.
+        tracked = role_id in auto.get("roles", {})
         sats: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         for s in sessions:
+            if s.get("task_id") in bound and not tracked:
+                continue
+            if tracked and s.get("source") != "antigravity":
+                continue
             if s.get("role") == role_id and s.get("status") == "running":
                 sid = str(s.get("session_id") or "")
                 if sid and sid not in seen_ids:
@@ -49,8 +57,14 @@ def project_orbit(snapshot: dict[str, Any]) -> dict[str, Any]:
                         "label": str(s.get("label") or sid),
                         "task_id": s.get("task_id"),
                     })
-        for t in tasks:
-            if t.get("owner") == role_id and t.get("status") == "in_progress":
+        for t in ([] if tracked else tasks):
+            workflow = t.get("workflow")
+            active = workflow["state"] == "running" if workflow else t.get("status") == "in_progress"
+            link = workflow.get("linked_task") if workflow else None
+            task_state = bound.get(link or t.get("task_id"))
+            if task_state is not None:
+                active = task_state.get("runtime_status") == "running"
+            if t.get("owner") == role_id and active:
                 tid = str(t.get("task_id") or "")
                 if tid and not any(s.get("task_id") == tid for s in sats):
                     sats.append({
@@ -71,7 +85,13 @@ def project_orbit(snapshot: dict[str, Any]) -> dict[str, Any]:
         synced_at = q.get("synced_at")
         reliability = "demo" if is_demo else ("live" if _is_fresh(synced_at, now, 3600) else ("stale" if synced_at else "unconfigured"))
 
+        telemetry = {"pool": q.get("pool")} if q.get("pool") else {}
+        if tracked:
+            state = "idle" if auto.get("activity_status") == "ok" and not auto.get("unattributed") else "unknown"
+            telemetry = {"activity": "running" if sats else state, "pool": q.get("pool")}
+
         nodes.append({
+            **telemetry,
             "id": role_id,
             "name": rc.get("name", role_id.title()),
             "provider": rc.get("provider", ""),

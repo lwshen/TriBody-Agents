@@ -15,13 +15,17 @@
   async function poll() {
     try {
       const res = await fetch(`/api/state?lang=${encodeURIComponent(i18n.getLang())}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error('Offline');
       const data = await res.json();
       const lang = i18n.getLang();
       const roles = data.config?.roles || {};
       const pending = (data.decisions || []).filter(d => d.status === 'pending');
       const running = (data.tasks || []).filter(tk => tk.status === 'in_progress' || tk.status === 'review');
 
-      document.getElementById('widgetStatus').textContent = pending.length
+      const blocked = window.TriBodyBlockers.renderLink(document.getElementById('widgetBlocker'), data, lang === 'zh');
+      document.getElementById('widgetStatus').textContent = blocked
+        ? window.TriBodyBlockers.count(blocked, lang === 'zh')
+        : pending.length
         ? t('popoverPending').replace('{n}', pending.length)
         : running.length
           ? t('popoverRunning').replace('{n}', running.length)
@@ -32,7 +36,7 @@
 
       document.getElementById('widgetRings').innerHTML = (data.orbit?.nodes || []).map(n => {
         const burn = typeof n.burn_rate_pct_per_h === 'number' ? `−${n.burn_rate_pct_per_h.toFixed(1)}%/h` : '—';
-        return `<div class="popover-ring-item">${ringHtml(n.remaining_pct, n.color, n.pressure)}<strong>${esc(n.name)}</strong><small>${burn}</small></div>`;
+        return `<div class="popover-ring-item">${ringHtml(n.remaining_pct, n.color, n.pressure)}<strong>${esc(n.name)}</strong><small>${esc(i18n.activityLabel(n) || burn)}</small>${i18n.quotaPool(n) ? `<small>${esc(i18n.quotaPool(n))}</small>` : ''}</div>`;
       }).join('');
 
       const decEl = document.getElementById('widgetDecision');
@@ -46,15 +50,21 @@
       document.getElementById('widgetTasks').innerHTML = running.length
         ? running.slice(0, 4).map(tk => {
             const color = roles[tk.owner]?.color || '#22d3ee';
+            if (tk.workflow) {
+              const w = tk.workflow;
+              const label = w.total ? w.count + '/' + w.total : w.state;
+              return `<div class="popover-task-row"><span class="popover-task-title">${esc(tk.title)}</span><b class="popover-task-pct">${esc(label)}</b></div>`;
+            }
             const pct = Math.max(8, Math.min(100, Number(tk.progress) || 50));
             return `<div class="popover-task-row" style="--row-color:${esc(color)}"><i class="charge-bg" style="width:${pct}%"></i><span class="popover-task-title">${esc(tk.title)}</span><b class="popover-task-pct">${pct}%</b></div>`;
           }).join('')
-        : `<p class="empty-note" style="margin:0">${t('popoverNoTasks')}</p>`;
+        : blocked ? '' : `<p class="empty-note" style="margin:0">${t('popoverNoTasks')}</p>`;
 
       const r = data.routing || {};
       document.getElementById('widgetRoute').textContent = lang === 'zh' ? r.summary_zh : r.summary_en;
       document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
     } catch {
+      document.getElementById('widgetStatus').textContent = t('statusOffline');
       document.getElementById('widgetRoute').textContent = t('statusOffline');
     }
   }

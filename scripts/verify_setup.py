@@ -88,7 +88,8 @@ def main() -> int:
             assert "lan_enabled" in remote
 
             # Verify Web App HTML views, PWA manifest, and icon serve cleanly
-            for route in ("/", "/orbit", "/widget", "/manifest.webmanifest", "/favicon.svg", "/icon-512.png", "/orbit.js", "/cockpit.js", "/i18n.js"):
+            for route in ("/", "/orbit", "/widget", "/manifest.webmanifest", "/favicon.svg", "/icon-512.png",
+                          "/orbit.js", "/cockpit.js", "/widget.js", "/blockers.js", "/i18n.js"):
                 body = _get_bytes(f"{base}{route}")
                 assert len(body) > 50, f"Empty asset at {route}"
 

@@ -12,13 +12,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .antigravity import AntigravityMonitor
 from .collectors import InboxCollector, collect_local_sessions_metadata
-from .config import _configure_console_utf8, load_config, repo_root, resolve_data_dir, save_config
+from .config import _configure_console_utf8, load_config, repo_root, resolve_data_dir, update_config
 from .demo import build_demo_snapshot, build_demo_tokens
 from .orbit import project_orbit
 from .routing import evaluate_routing, reserve_advisor_gate
 from .quota_collectors import QuotaCollector
+from .task_activity import ActivityObserver
+from .telemetry import health, settings_patch
 from .store import TriBodyStore, utc_now
+from .workflows import Workflows
 
 
 def discover_lan_ips() -> list[str]:
@@ -64,28 +68,60 @@ class TriBodyApp:
         listen_host: str = "127.0.0.1",
         listen_port: int = 8765,
         read_only_lan: bool = False,
+        workflow_projects: Path | None = None,
+        resume_workflows: Path | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.store = TriBodyStore(data_dir)
         self.inbox = InboxCollector(self.store)
         self.quota_collector = QuotaCollector(self.store)
+        self.activity_observer = ActivityObserver(self.store)
         self.web_dir = repo_root() / "web"
         self.assets_dir = repo_root() / "assets"
         self.demo_mode = demo_mode
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.read_only_lan = read_only_lan
+        if workflow_projects and resume_workflows:
+            raise ValueError("Choose one workflow queue")
+        if (workflow_projects or resume_workflows) and (demo_mode or (listen_host not in ("localhost", "127.0.0.1", "::1") and not read_only_lan)):
+            raise ValueError("Workflows require live mode and loopback or read-only LAN")
+        if resume_workflows:
+            workflow_projects = resume_workflows / "projects.json"
+        self.workflows = Workflows(self.store, workflow_projects, resume_from=resume_workflows,
+                                   port=listen_port) if workflow_projects else None
 
-    def snapshot(self, force_demo: bool | None = None, lang: str | None = None) -> dict[str, Any]:
+        self.monitor = AntigravityMonitor(data_dir)
+        self._settings_lock = threading.Lock()
+
+    def configure(self, *, patch: dict | None = None, demo: bool | None = None) -> dict:
+        with self._settings_lock:
+            if demo is not None:
+                self.demo_mode = demo
+            config = update_config(self.data_dir, patch) if patch else self.store.get_config()
+            self.monitor.configure(config, self.demo_mode)
+            self.quota_collector.configure(config, self.demo_mode)
+            self.activity_observer.configure(config, self.demo_mode)
+            return config
+
+    def close(self) -> None:
+        self.activity_observer.stop()
+        self.quota_collector.stop()
+        self.monitor.configure({}, demo=True)
+
+    def snapshot(self, force_demo: bool | None = None, lang: str | None = None, *, local=False) -> dict[str, Any]:
         use_demo = self.demo_mode if force_demo is None else force_demo
         config = self.store.get_config()
         if use_demo:
             snap = build_demo_snapshot(config, lang=lang)
         else:
             self.inbox.poll()
-            self.quota_collector.refresh_claude()
+            claude_status = self.quota_collector.refresh_claude() if not self.demo_mode else 'disabled'
             collect_local_sessions_metadata(self.store)
-            quotas = self.store.get_quotas()
+            quotas, agy = self.store.quota_snapshot(config)
+            auto_sessions = self.monitor.sessions(agy) if not self.demo_mode else []
+            if self.demo_mode and agy["enabled"]:
+                agy["activity_status"] = "off"
             gates = self.store.get_gates(limit=100)
             routing = evaluate_routing(quotas, gates, config)
             snap = {
@@ -95,11 +131,31 @@ class TriBodyApp:
                 "quotas": quotas,
                 "routing": routing,
                 "tasks": self.store.get_tasks(),
+                "task_activity": self.activity_observer.snapshots(),
                 "decisions": self.store.get_decisions(),
-                "sessions": self.store.get_sessions(),
+                "sessions": self.store.get_sessions() + auto_sessions,
+                "antigravity": agy,
                 "dispatches": self.store.get_dispatches(limit=24),
                 "gates": list(reversed(gates[-20:])),
             }
+            snap["telemetry"] = health(self.store, config, quotas, agy, claude_status, snap["task_activity"])
+            if not local:
+                snap["task_activity"] = {
+                    key: {field: value.get(field) for field in ("runtime_status", "available", "stale", "enabled")}
+                    for key, value in snap["task_activity"].items()
+                }
+            if self.workflows:
+                rows = self.workflows.snapshot(local)
+                originals = {t["task_id"]: t for t in snap["tasks"]}
+                for row in rows:
+                    linked = row["workflow"].get("linked_task")
+                    if linked in originals and originals[linked]["project"] == row["project"]:
+                        original = originals.pop(linked)
+                        row.update(title=original["title"], track=original["track"])
+                snap["tasks"] = rows + list(originals.values())
+                if local:
+                    snap["workflow_controls"] = not self.workflows.failure
+                    snap["workflow_projects"] = [] if self.workflows.resume_only else list(self.workflows.projects)
         snap["orbit"] = project_orbit(snap)
         return snap
 
@@ -137,6 +193,16 @@ def make_handler(app: TriBodyApp) -> type[BaseHTTPRequestHandler]:
         def _is_loopback(self) -> bool:
             ip = (self.client_address[0] or "").strip()
             return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+        def _local_settings(self) -> bool:
+            if not self._is_loopback():
+                return False
+            host = self.headers.get("Host", "").lower()
+            port = self.server.server_address[1]
+            allowed = {f"{name}:{port}" for name in ("localhost", "127.0.0.1", "[::1]")}
+            if port == 80:
+                allowed.update({"localhost", "127.0.0.1", "[::1]"})
+            return host in allowed and self.headers.get("Origin", "http://" + host) == "http://" + host
 
         def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -193,13 +259,16 @@ def make_handler(app: TriBodyApp) -> type[BaseHTTPRequestHandler]:
                 self._send_json({
                     "ok": True,
                     "demo_mode": app.demo_mode,
+                    "workflow_status": ("disabled" if not app.workflows else
+                                        "stopped" if app.workflows.failure else "enabled"),
                     "read_only_client": app.read_only_lan and not self._is_loopback(),
                     "server_time": utc_now(),
                 })
                 return
             if path == "/api/state":
-                snap = app.snapshot(force_demo=force_demo, lang=lang_q)
+                snap = app.snapshot(force_demo=force_demo, lang=lang_q, local=self._local_settings())
                 snap["read_only_client"] = app.read_only_lan and not self._is_loopback()
+                snap["can_configure_antigravity"] = self._local_settings() and not (app.demo_mode or snap["is_demo"])
                 self._send_json(snap)
                 return
             if path == "/api/orbit":
@@ -254,13 +323,64 @@ def make_handler(app: TriBodyApp) -> type[BaseHTTPRequestHandler]:
 
             body = self._read_json_body()
             try:
+                if path in ("/api/workflows", "/api/workflows/control"):
+                    if (not app.workflows or app.demo_mode or not self._local_settings()
+                            or self.headers.get_content_type() != "application/json"
+                            or self.headers.get("X-TriBody-Workflow") != "1"):
+                        self._send_json({"error": "workflow_access_denied"}, HTTPStatus.FORBIDDEN)
+                        return
+                    if path == "/api/workflows":
+                        if app.workflows.resume_only:
+                            self._send_json({"error": "resume_only"}, HTTPStatus.FORBIDDEN)
+                            return
+                        if set(body) != {"project", "title", "brief", "mode", "request_id"}:
+                            raise ValueError("Invalid submission fields")
+                        task_id = app.workflows.submit(**body)
+                    else:
+                        task_id = body.get("task_id")
+                        if body.get("action") == "claim-owner":
+                            result = app.workflows.claim_owner(task_id, body.get("run_id"), body.get("revision"))
+                            self._send_json(result, HTTPStatus.ACCEPTED)
+                            return
+                        app.workflows.control(task_id, body.get("action"), body.get("guidance", ""),
+                                              revision=body.get("revision"), response=body.get("response"),
+                                              request=body.get("request"), outcome=body.get("outcome"),
+                                              artifact=body.get("artifact"))
+                    self._send_json({"ok": True, "task_id": task_id}, HTTPStatus.ACCEPTED)
+                    return
                 if path == "/api/demo/toggle":
-                    app.demo_mode = bool(body.get("enabled", not app.demo_mode))
+                    if app.workflows:
+                        self._send_json({"error": "use_demo_preview_only"}, HTTPStatus.CONFLICT)
+                        return
+                    app.configure(demo=bool(body.get("enabled", not app.demo_mode)))
                     self._send_json({"ok": True, "demo_mode": app.demo_mode})
                     return
+                if path == "/api/collectors":
+                    if (not self._local_settings() or app.demo_mode
+                            or self.headers.get("X-TriBody-Local") != "1"
+                            or self.headers.get_content_type() != "application/json"):
+                        self._send_json({"ok": False, "error": "local_live_only"}, HTTPStatus.FORBIDDEN)
+                        return
+                    app.configure(patch=settings_patch(body))
+                    self._send_json({"ok": True})
+                    return
+                if path == "/api/antigravity":
+                    if (not self._local_settings() or self.headers.get("X-TriBody-Local") != "1"
+                            or app.demo_mode):
+                        self._send_json({"ok": False, "error": "local_live_only"}, HTTPStatus.FORBIDDEN)
+                        return
+                    if type(body.get("enabled")) is not bool:
+                        raise ValueError("enabled must be a boolean")
+                    app.configure(patch={"collectors": {"antigravity": {"enabled": body["enabled"]}}})
+                    self._send_json({"ok": True, "enabled": body["enabled"]})
+                    return
                 if path == "/api/config":
-                    save_config(app.data_dir, body)
-                    self._send_json({"ok": True, "config": load_config(app.data_dir)})
+                    # Generic config writes cannot opt a host into local AG data access.
+                    if "collectors" in body:
+                        if not isinstance(body["collectors"], dict):
+                            raise ValueError("collectors must be an object")
+                        body.pop("collectors")
+                    self._send_json({"ok": True, "config": app.configure(patch=body)})
                     return
                 if path == "/api/quotas":
                     updated = app.store.set_quota(
@@ -373,6 +493,8 @@ def run_server(
     data_dir: Path | None = None,
     demo_mode: bool = False,
     read_only_lan: bool = False,
+    workflow_projects: Path | None = None,
+    resume_workflows: Path | None = None,
 ) -> None:
     _configure_console_utf8()
     resolved = resolve_data_dir(data_dir)
@@ -382,9 +504,12 @@ def run_server(
         listen_host=host,
         listen_port=port,
         read_only_lan=read_only_lan,
+        workflow_projects=workflow_projects,
+        resume_workflows=resume_workflows,
     )
     server = ThreadingHTTPServer((host, port), make_handler(app))
-    app.quota_collector.start()
+    if app.workflows:
+        app.workflows.start()
     mode_tag = "DEMO" if demo_mode else "LIVE"
     lan_note = " · LAN READ-ONLY" if (host in ("0.0.0.0", "::") and read_only_lan) else (" · LAN" if host in ("0.0.0.0", "::") else "")
     print(f"TriBody Cockpit [{mode_tag}{lan_note}] listening on http://{host}:{port}")
@@ -396,9 +521,12 @@ def run_server(
             print(f"  iPad / LAN   : http://{ip}:{port}/   (3D Orbit: http://{ip}:{port}/orbit)")
     print(f"  Workspace    : {resolved}")
     try:
+        app.configure()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down TriBody Cockpit.")
     finally:
-        app.quota_collector.stop()
+        app.close()
         server.server_close()
+        if app.workflows:
+            app.workflows.close()

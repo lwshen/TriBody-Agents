@@ -1,50 +1,51 @@
-# Agent Onboarding Guide (`AGENT_START.md`)
+# Set up TriBody in three steps
 
-Executable setup protocol when a user hands this repository to an AI coding agent. Keep every reply **concise and plain-spoken**.
+Gemini 4 Neon (Neo) in Antigravity is always the user-facing Hub. It owns intent,
+boundaries, aesthetic choices and acceptance. Sol or Astra executes. Reserve Claude
+Opus for `visual_or_tone`, `major_plan_fork` and `rework_arbitration` after two
+failed revisions. Send at least two options in <=3KB of text. No routine code,
+debugging or raw repository reads.
 
----
+## 1. Probe before writing
 
-## Phase 1 — Ask About the User's Workflow First (Do Not Skip)
+Run `python3 -m tribody probe --json`. Report missing tools briefly. A Codex
+sign-in hint only means a file exists. Gemini sign-in means usage was observed.
+Neither indicates a subscription. Never request credentials or invent quotas.
 
-Before editing `data/config.json` or writing any rules, ask the 5 concise questions in [WORKFLOW_INTERVIEW.md](WORKFLOW_INTERVIEW.md) in **one single turn** (what models/subscriptions they use, their 80% daily workload, quota/context pain points, hard approval boundaries, and high-stakes projects).
+## 2. Ask once
 
-Wait for their answers before proposing or writing configs.
+Use [the short question](WORKFLOW_INTERVIEW.md). Keep current approval rules.
+Codex Pro selects Astra 6.3 automatically. Only Plus needs the Sol/Astra choice.
+Wait for missing answers before writing. Skip questions already answered.
 
----
+## 3. Configure, verify and hand off
 
-## Phase 2 — Propose a Model-Capability Split (High-Bar Opus/Advisor Guardrail)
+Run **one** matching command, substituting the actual Gemini tier. Omit
+`--gemini-tier` if unknown. Add `--enable-antigravity` only on explicit opt-in.
 
-Using [WORKFLOW_INTERVIEW.md](WORKFLOW_INTERVIEW.md) and [ARCHITECTURE.md](ARCHITECTURE.md), reply with a **short decision table** and ask the user to confirm:
+```sh
+python3 -m tribody configure --codex-tier pro --gemini-tier plus
+python3 -m tribody configure --codex-tier plus --gemini-tier pro --executor-profile sol
+python3 -m tribody configure --codex-tier plus --gemini-tier plus --executor-profile astra63
+```
 
-| Role | Assigned Model | Owns | Explicitly Forbidden | Quota Guardrail |
-|---|---|---|---|---|
-| **Hub** | Fast coordinator | Plain-language intake, Track 0 small edits, single-axis briefs, receipt verification | Sprawling multi-file grinds or raw log hoarding | Thin-hub `<30%` |
-| **Executor** | Strong coding/CLI model | Multi-file coding, write-run-fix loops, data/scripts, automated tests | Guessing ambiguous goals without a clear brief | Recovery `<20%` |
-| **Advisor** *(high bar)* | Scarce flagship (e.g., Claude Opus) | **Only 3 gates**: `visual_or_tone`, `major_plan_fork`, `rework_arbitration` | **Never** routine code, normal debugging, or browsing raw directories (prevents rapid quota drain) | `<=3KB` text brief; 3/5h cap; `<30%` breaker |
+Check `python3 -m tribody status --json` for the chosen profile. Render
+[workspace rules](../templates/AGENTS_SNIPPET.template.md) with the saved models,
+thresholds and approval boundaries. Install within the authorized workspace,
+preserving existing rules. Never overwrite global instructions. Profile settings
+guide the agent. Verify model availability and tool support before dispatch,
+since the default command still uses the local Codex CLI settings.
 
-Wait for the user to confirm or tweak the proposal.
+Run `python3 scripts/verify_setup.py` for an isolated smoke test. Start Live Mode
+with `bash scripts/start.sh` (Windows: `scripts\start.cmd`). Check the actual
+Cockpit, `/orbit`, `/widget` and `/api/state` at the configured host and port
+(default `http://127.0.0.1:8765/`). For opted-in sync, verify both Antigravity
+status fields and real sources using [telemetry checks](TELEMETRY_API.md#antigravity).
+Keep demo readings separate. Report any missing integration.
 
----
+Close in four short lines in the user's language:
 
-## Phase 3 — Apply, Launch, Verify & Deliver Concise Cheat Sheet
-
-Only after confirmation:
-
-1. **Initialize clean workspace**:
-   ```bash
-   python3 -m tribody init
-   ```
-2. **Apply agreed role labels, thresholds, and `routing.must_consult_projects`** to `data/config.json`, setting `workflow_profile.interview_completed` to `true`.
-3. **Generate tailored rules** from `templates/AGENTS_SNIPPET.template.md` (show where to place them; never overwrite existing global rules without permission).
-4. **Verify**:
-   ```bash
-   python3 scripts/verify_setup.py
-   ```
-5. **Launch the Cockpit**:
-   - Demo preview: `bash scripts/start.sh --demo` (Windows: double-click `scripts\start-demo.cmd` or `powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Demo -Open`)
-   - Live workspace: `bash scripts/start.sh` (Windows: double-click `scripts\start.cmd` or `powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Open`)
-6. **Close with a crisp 4-item user reminder card** (keep it short!):
-   - **Multi-agent tasks ready to hand off**: e.g., multi-file features, debug-test loops, data processing/scripts, batch automation.
-   - **How to call Opus anytime**: *"If a task hasn't invoked Opus/Advisor automatically, just tell me 'Please consult Opus on this' (or use `--priority critical`) so we never over-save on work you care about."*
-   - **URLs**: Cockpit `http://127.0.0.1:8765/`, 3D Orbit `/orbit`, Widget `/widget`.
-   - **Verification**: `verify_setup.py` result + config path (`data/config.json`) + 1 starter command.
+1. Give Gemini 4 Neon complex work in Antigravity for automatic, quota-aware TriBody routing.
+2. To request it explicitly, tell Neo “Use TriBody multi-agent collaboration.”
+3. Name the stage for Claude Opus upfront or use `--priority critical`.
+4. Give the selected profile, verification result and only the URLs checked.

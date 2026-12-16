@@ -6,6 +6,7 @@ import datetime as dt
 import math
 from typing import Any
 
+from .config import EXECUTOR_PROFILES
 from .store import TriBodyStore, utc_now
 
 
@@ -138,6 +139,9 @@ def evaluate_routing(
 ) -> dict[str, Any]:
     now = now or dt.datetime.now(dt.timezone.utc)
     r_cfg = config.get("routing", {})
+    profile = r_cfg.get("executor_profile", "astra63")
+    if not isinstance(profile, str) or profile not in EXECUTOR_PROFILES:
+        profile = "astra63"
     roles = config.get("roles", {})
     stale_after = int(r_cfg.get("quota_stale_after_seconds", 21600))
 
@@ -228,6 +232,9 @@ def evaluate_routing(
         "consult_provider": adv_provider if force_advisor else None,
         "override": force_advisor,
         "required_gate": "major_plan_fork" if force_advisor else None,
+        "executor_profile": profile,
+        "profile_summary_en": EXECUTOR_PROFILES[profile]["summary_en"],
+        "profile_summary_zh": EXECUTOR_PROFILES[profile]["summary_zh"],
         "summary_en": " ".join([summary_en, *notes_en, gate_en]),
         "summary_zh": "".join([summary_zh, *notes_zh, gate_zh]),
         "gate_budget": budget,

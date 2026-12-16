@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 import sys
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -692,6 +693,10 @@ if (-not $failed) { throw "Empty stubs must fail" }
         finally:
             server.shutdown()
             server.server_close()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required to exercise monitor rendering")
+    def test_blocker_visibility(self) -> None:
+        subprocess.run(["node", str(Path(__file__).with_name("monitor_blockers.js"))], check=True, timeout=10)
 
     def test_orbit_renderer_power_and_gpu_guardrails(self) -> None:
         import re

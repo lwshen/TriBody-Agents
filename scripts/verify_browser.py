@@ -47,6 +47,71 @@ def _check_pwa_and_controls(page, base):
     assert page.request.get(base + "/api/state").json()["is_demo"] is True
 
 
+def _check_antigravity(page, base):
+    """Drive the actual UI against synthetic responses, never starting a local collector."""
+    snapshot = page.request.get(base + "/api/state?demo=0").json()
+    ag = {"enabled": False, "roles": {"hub": "gemini", "advisor": "claude"}}
+    snapshot.update(antigravity=ag, can_configure_antigravity=True)
+    nodes = {n["id"]: n for n in snapshot["orbit"]["nodes"]}
+    changes = []
+    telemetry = snapshot["telemetry"]
+    initial = dict(telemetry["settings"])
+
+    def toggle(route):
+        req = route.request
+        changes.append((req.method, req.headers.get("x-tribody-local"), req.post_data_json))
+        settings = req.post_data_json
+        telemetry["settings"] = settings
+        telemetry["channels"]["hub"].update(source="gemini" if settings["gemini"] else "manual", status="ok")
+        telemetry["channels"]["advisor"].update(source=settings["claude_source"] if settings["claude"] else "manual",
+                                                 status="ok")
+        ag.update(enabled=settings["models"], quota_status="ok", activity_status="ok")
+        nodes["hub"].update(activity="idle", source="agy_usage", pool="gemini", window="7d", remaining_pct=23)
+        nodes["advisor"].update(activity="running", source="agy_usage", pool="claude_gpt", window="5h",
+                                remaining_pct=0, active=True, concurrent=1)
+        route.fulfill(json={"ok": True})
+
+    page.route("**/api/state*", lambda route: route.fulfill(json=snapshot))
+    page.route("**/api/collectors", toggle)
+    page.goto(base + "/?lang=zh")
+    page.click("#agyToggle")
+    for name in ("gemini", "claude", "models"):
+        page.check(f"#collectorForm [name={name}]")
+    page.select_option("#collectorForm [name=claude_source]", "claude_gpt")
+    page.click("#saveCollectors")
+    page.wait_for_selector("#quotaGrid:has-text('Claude/GPT')")
+    assert "Claude/GPT 共享" in page.locator("#quotaGrid").inner_text()
+    assert "空闲" in page.locator("#quotaGrid").inner_text()
+    assert "运行中" in page.locator("#quotaGrid").inner_text()
+    assert "运行中" in page.locator(".orbit-nodes").inner_text()
+    assert page.locator('#quotaForm option:disabled').count() == 2
+    assert page.locator("#quotaGrid .ring-center").all_text_contents() == ["23%", "—", "0%"]
+    assert page.locator("[data-edit-quota]").count() == 1
+    page.click('[data-set-lang="en"]')
+    page.wait_for_selector("#agyStatus:has-text('Quotas synced')")
+    ag.update(quota_status="missing_cli", activity_status="partial", unattributed=1)
+    for key in ag["roles"]:
+        telemetry["channels"][key]["status"] = "missing_cli"
+        nodes[key].update(remaining_pct=None, activity="unknown", active=False, concurrent=0)
+    page.click("#refreshBtn")
+    page.wait_for_selector("#quotaGrid:has-text('PATH')")
+    assert "Unidentified model" in page.locator("#agyStatus").inner_text()
+    assert page.locator('[data-activity="unknown"]').count() == 2
+    assert page.locator("#quotaGrid .ring-center").all_text_contents() == ["—", "—", "—"]
+    page.click("#agyToggle")
+    for name in ("gemini", "claude", "models"):
+        page.uncheck(f"#collectorForm [name={name}]")
+    page.select_option("#collectorForm [name=claude_source]", "claude_code")
+    page.click("#saveCollectors")
+    page.wait_for_selector("#agyStatus:has-text('Quota sync off')")
+    selected = dict(initial, gemini=True, claude=True, models=True, claude_source="claude_gpt")
+    assert changes == [("POST", "1", selected), ("POST", "1", initial)]
+    snapshot["can_configure_antigravity"] = False
+    page.click("#refreshBtn")
+    page.wait_for_selector("#agyToggle", state="hidden")
+    assert page.locator("#agySync").is_visible()
+
+
 def main() -> int:
     try:
         from playwright.sync_api import sync_playwright
@@ -107,6 +172,12 @@ def main() -> int:
                         checks["desktop_cockpit_and_3d_canvas"] = True
                         _check_pwa_and_controls(page, base)
                         checks["pwa_theme_and_live_controls"] = True
+                        assert not page.locator("#agySync").is_visible()
+                        ag_page = ctx.new_page()
+                        ag_page.on("pageerror", lambda e: errors.append(f"antigravity pageerror: {e}"))
+                        _check_antigravity(ag_page, base)
+                        ag_page.close()
+                        checks["local_antigravity_switch_and_status"] = True
 
                         # Verify zero-permission Menu-Bar Dropdown (click + shortcut M)
                         page.click("#menuBarBtn")
