@@ -410,6 +410,34 @@
               ><span data-i18n="fieldProject">Project</span>
               <select id="workflowProject"></select>
             </label>
+            <label id="workflowPriorityGroup" hidden>
+              <span id="workflowPriorityLabel"></span>
+              <select id="workflowPriority">
+                <option value="normal"></option>
+                <option value="critical"></option>
+              </select>
+            </label>
+            <label
+              ><span id="taskSourceLabel"></span>
+              <select id="taskSource">
+                <option value=""></option>
+                <option value="jira">Jira</option>
+                <option value="feishu"></option>
+              </select>
+            </label>
+            <div id="sourcePicker" hidden>
+              <div class="source-row">
+                <input id="sourceReference" autocomplete="off" />
+                <button type="button" id="sourcePreview"></button>
+                <button type="button" id="sourceInbox"></button>
+              </div>
+              <select id="sourceItems" hidden></select>
+              <p id="sourceStatus" role="status" class="activity-help"></p>
+            </div>
+            <details id="dependencyPicker">
+              <summary id="dependencySummary"></summary>
+              <div id="dependencyList"></div>
+            </details>
             <p id="workflowWarning" class="activity-help"></p>
           </div>
         </div>

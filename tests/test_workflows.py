@@ -682,3 +682,81 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(main(args + [action, task]), 0)
         self.assertEqual(len(self.queue.jobs), 2)
         self.agent.assert_not_called()
+
+    def test_combined_queue_keeps_old_state_and_serializes_work(self):
+        # Identical project names must not cross runtime boundaries.
+        old = self.queue.submit(**{**self.fields, "mode": "plan"})
+        self.run_steps(1)
+        legacy = self.store.data_dir
+        (legacy / "projects.json").write_text(self.path.read_text())
+        self.queue.close()
+        before = (legacy / "workflows/queue.json").read_bytes()
+        primary = self.root / "primary"
+        app = TriBodyApp(primary, workflow_projects=self.path, resume_workflows=legacy)
+        self.queue = app.workflows
+        self.assertEqual(self.queue.submit(**{**self.fields, "mode": "plan"}), old)
+        with self.assertRaisesRegex(ValueError, "Request ID"):
+            self.queue.submit(**self.fields)
+        new = self.queue.submit(**{**self.fields, "request_id": "second-job"})
+        self.assertEqual(app.snapshot(local=True)["workflow_projects"], ["example"])
+        self.assertTrue(app.snapshot(local=True)["workflow_legacy"])
+        self.assertNotIn("workflow_legacy", app.snapshot())
+        self.assertEqual({r["task_id"] for r in self.queue.snapshot(True)}, {old, new})
+        with self.assertRaises((OSError, ValueError)):
+            Workflows(self.store, self.path)
+        self.agent.side_effect = [PLAN, OK, OK, ACCEPT, OK, OK, ACCEPT]
+        self.run_steps(1)
+        self.assertEqual((legacy / "workflows/queue.json").read_bytes(), before)
+        self.queue.control(old, "resume")
+        self.run_steps(4)
+        self.assertEqual(self.queue.legacy.jobs[old]["state"], "done")
+        self.assertEqual(self.queue.jobs[new]["state"], "queued")
+        self.assertEqual(self.agent.call_args.args[1]["task_id"], old)
+        self.queue.close()
+        self.queue = TriBodyApp(primary, workflow_projects=self.path, resume_workflows=legacy).workflows
+        self.run_steps(4)
+        self.assertFalse(self.queue.run_one())
+        self.assertTrue(all(r["receipt_verified"] for r in self.queue.snapshot(True)))
+        self.assertEqual(list(self.queue.jobs), [new])
+        self.assertEqual(list(self.queue.legacy.jobs), [old])
+        for queue, task in ((self.queue, new), (self.queue.legacy, old)):
+            self.assertTrue((queue.directory / queue.jobs[task]["checks"]["receipt"]).exists())
+
+    def test_combined_rejects_ambiguous_ids_and_releases_both_locks(self):
+        self.queue.submit(**self.fields)
+        self.queue.close()
+        legacy = self.store.data_dir
+        (legacy / "projects.json").write_text(self.path.read_text())
+        other = self.root / "other"
+        (other / "workflows").mkdir(parents=True)
+        (other / "workflows/queue.json").write_bytes((legacy / "workflows/queue.json").read_bytes())
+        with self.assertRaisesRegex(ValueError, "Duplicate workflow ID"):
+            TriBodyApp(other, workflow_projects=self.path, resume_workflows=legacy)
+        for path in (other, legacy):
+            Workflows(TriBodyStore(path), self.path).close()
+
+    def test_task_cli_default_run_and_explicit_manual_and_plan(self):
+        self.queue.close()
+        home = self.store.data_dir
+        app = TriBodyApp(home, workflow_projects=self.path)
+        self.queue = app.workflows
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        args = ["--data-dir", str(home), "task", "create", "goal", "--port", str(server.server_port)]
+        with patch("tribody.__main__._configure_console_utf8"), patch("builtins.print"):
+            self.assertEqual(main(args), 0)
+            (home / "workflow-projects.json").write_text(self.path.read_text())
+            self.assertEqual(main(args + ["--mode", "manual"]), 0)
+            self.assertFalse(self.queue.jobs)
+            for _ in range(2):
+                self.assertEqual(main(args + ["--request-id", "unique-id"]), 0)
+            self.assertEqual(main(args + ["--mode", "plan", "--notes", "only plan"]), 0)
+            self.assertEqual(main(args + ["--project", "invalid"]), 1)
+            self.assertEqual(main(args[:2] + ["workflow", "--port", str(server.server_port),
+                "submit", "--project", "example", "--title", "auto", "--prompt-file", str(self.path)]), 0)
+        self.assertEqual([j["mode"] for j in self.queue.jobs.values()], ["run", "plan", "run"])
+        self.assertEqual([j["brief"] for j in self.queue.jobs.values()][:2], ["goal", "only plan"])
+        self.assertEqual(len(self.store.get_tasks()), 2)
+        self.agent.assert_not_called()

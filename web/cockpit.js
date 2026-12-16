@@ -460,7 +460,16 @@
       if (w.blocker.decision === 'approve') return zh ? '已记录授权' : 'Approval recorded';
       return w.blocker.decision ? (zh ? '未授权' : 'Not approved') : (zh ? '待授权' : 'Approval required');
     }
+    if (w.state === 'queued' && w.waiting_for?.length) {
+      return zh ? `等待 ${w.waiting_for.length} 项前置验收` : `Waiting on ${w.waiting_for.length} prerequisites`;
+    }
+    if (w.state === 'queued' && w.retry) {
+      const time = new Date(w.retry.at * 1000).toLocaleTimeString();
+      if (Date.now() >= w.retry.at * 1000) return zh ? '已排队重试' : 'Retry queued';
+      return zh ? `等待重试 · ${time} · 无需操作` : `Retry at ${time} · No action needed`;
+    }
     const labels = {
+      advise: ['Opus 评审中', 'Opus review'],
       queued: ['排队中', 'Queued'], planned: ['计划待确认', 'Plan ready'],
       owner_wait: ['等待主会话接单', 'Waiting for owner'], owner_active: ['主会话已接单', 'Claimed by owner'],
       paused: ['已暂停', 'Paused'], blocked: ['等待处理', 'Blocked'],
@@ -506,11 +515,19 @@
     const evidence = w.checks?.results || [];
     return `<section class="activity-section">
       <h3>${esc(workflowLabel(w))}${w.total ? ` · ${w.count}/${w.total} ${zh ? '步骤完成' : 'steps completed'}` : ''}</h3>
+      ${w.source ? `<p class="activity-help">${esc(w.source.kind)} · ${esc(w.source.id)}</p>` : ''}
+      ${w.depends_on ? `<p class="activity-help">${zh ? '前置任务' : 'Prerequisites'} · ${w.depends_on.map(id => {
+        const dep = state.tasks.find(x => x.task_id === id);
+        const pending = w.waiting_for?.find(x => x.task_id === id);
+        return esc([id, dep?.title, pending ? (dep ? workflowLabel(dep.workflow) : (zh ? '未接入' : 'Missing')) : '✓'].join(' '));
+      }).join('<br>')}</p>` : ''}
       <div class="task-meta">${esc(w.linked_task)} ${esc(w.provider)} ${esc(w.run_id)}</div>
+      ${w.hub_fallback ? `<p class="activity-help">${zh ? 'Antigravity 不可用，本任务由 Codex 接替中枢。' : 'Antigravity unavailable. Codex is coordinating this task.'}</p>` : ''}
       <div class="task-actions">${workflowActions(task, zh)}</div>
+      ${(w.advice || []).map(a => `<p class="workflow-reason"><strong>${esc(a.model)} · ${esc(a.gate)}</strong><br>${esc(a.summary)}</p>`).join('')}
       ${[needsResponse(w) ? blockerSummary(task, zh) : w.reason, w.feedback, w.result].filter(Boolean).map(s => `<p class="workflow-reason">${esc(s)}</p>`).join('')}
       <ol class="workflow-steps">${(w.steps || []).map((s, i) =>
-        `<li ${i === w.count ? 'aria-current="step"' : ''}>${i < w.count ? '✓ ' : ''}${esc(s)}
+        `<li ${i === w.count ? 'aria-current="step"' : ''}>${i < w.count ? '✓ ' : ''}${w.routes ? (w.routes[i] === 'read' ? (zh ? '中枢只读 · ' : 'Hub read · ') : 'Codex · ') : ''}${esc(s)}
         ${w.completed[i] ? `<small>${esc(w.completed[i])}</small>` : ''}</li>`).join('')}</ol>
       ${evidence.map(r => `<p>${r.ok ? '✓' : '×'} ${esc(r.command)}</p>`).join('')}
     </section>`;
@@ -599,6 +616,7 @@
           <div class="task-meta">
             ${w?.linked_task ? `<span>${esc(w.linked_task)}</span>` : ''}
             <span>${esc(task.task_id)}</span>
+            ${w?.source ? `<span>${w.source.kind === 'jira' ? 'Jira' : (zh ? '飞书' : 'Feishu')} · ${esc(w.source.id)}</span>` : ''}
             <span>${esc(rInfo.name || task.owner)}</span>
             <span>${esc(task.project)}</span>
             <span>${esc(task.track)}</span>
@@ -1310,6 +1328,81 @@
       body: JSON.stringify(body) });
   }
 
+  let sourceVersion = 0;
+  let loadedSource = null;
+
+  function resetSource() {
+    sourceVersion++;
+    loadedSource = null;
+    const zh = i18n.getLang() === 'zh';
+    const kind = $('taskSource').value;
+    $('sourcePicker').hidden = !kind;
+    $('sourceReference').value = '';
+    $('sourceReference').placeholder = kind === 'jira' ? (zh ? '工单号或链接' : 'Issue key or link')
+      : (zh ? '飞书任务链接或 GUID' : 'Task link or GUID');
+    $('sourceReference').setAttribute('aria-label', $('sourceReference').placeholder);
+    $('sourceItems').hidden = true;
+    $('sourceItems').replaceChildren();
+    $('sourcePreview').textContent = zh ? '预览' : 'Preview';
+    $('sourceInbox').textContent = zh ? '我的待办' : 'My tasks';
+    $('sourceStatus').textContent = zh ? '只读预览，提交后才会调用模型。' : 'Read-only preview. Submit to start.';
+  }
+
+  async function loadSource(list) {
+    const zh = i18n.getLang() === 'zh';
+    const kind = $('taskSource').value;
+    const query = { kind };
+    if (!list) query.reference = $('sourceReference').value.trim();
+    const version = ++sourceVersion;
+    loadedSource = null;
+    $('sourceStatus').textContent = zh ? '正在读取…' : 'Loading…';
+    try {
+      const data = await postWorkflow('/api/workflows/source', query);
+      if (version !== sourceVersion || !$('newTaskDialog').open) return;
+      if (list) {
+        const items = $('sourceItems');
+        items.replaceChildren(new Option(zh ? '选择待办并预览' : 'Choose a task to preview', ''),
+          ...data.items.map(item => new Option(item.title, item.source.id)));
+        items.hidden = !data.items.length;
+        items.setAttribute('aria-label', items.options[0].textContent);
+        $('sourceStatus').textContent = zh ? `读取了 ${data.items.length} 项待办` : `${data.items.length} open tasks`;
+      } else {
+        const form = $('newTaskForm');
+        form.elements.title.value = data.title;
+        form.elements.notes.value = data.brief || data.title;
+        loadedSource = data.source;
+        $('sourceStatus').textContent = data.source.id + (zh ? ' · 请核对项目和正文，提交后才会入队。' : ' · Review the project and text before submitting.');
+      }
+    } catch (err) {
+      if (version === sourceVersion) $('sourceStatus').textContent = err.message;
+    }
+  }
+
+  $('taskSource').onchange = resetSource;
+  $('sourceReference').oninput = () => {
+    sourceVersion++;
+    loadedSource = null;
+    $('sourceStatus').textContent = '';
+    $('sourceItems').hidden = true;
+  };
+  $('sourcePreview').onclick = () => loadSource(false);
+  $('sourceInbox').onclick = () => loadSource(true);
+  $('sourceItems').onchange = () => {
+    $('sourceReference').value = $('sourceItems').value;
+    if ($('sourceItems').value) loadSource(false);
+    else { sourceVersion++; loadedSource = null; }
+  };
+
+  function dependencies() {
+    return Array.from($('dependencyList').querySelectorAll('input:checked'), el => el.value);
+  }
+  function dependencySummary() {
+    const count = dependencies().length;
+    $('dependencySummary').textContent = i18n.getLang() === 'zh' ?
+      `前置任务（已选 ${count}，全部验收后启动）` : `Prerequisites (${count} selected · wait for all)`;
+  }
+  $('dependencyList').onchange = dependencySummary;
+
   function updateWorkflowForm() {
     const form = $('newTaskForm');
     const mode = $('workflowMode').value;
@@ -1317,6 +1410,12 @@
     const zh = i18n.getLang() === 'zh';
     $('manualTaskFields').hidden = !manual;
     $('workflowProjectGroup').hidden = manual;
+    $('workflowProject').required = !manual;
+    const smart = state?.smart_projects?.includes($('workflowProject').value);
+    $('workflowPriorityGroup').hidden = manual || !smart;
+    $('workflowPriorityLabel').textContent = zh ? 'Opus 评审' : 'Opus review';
+    $('workflowPriority').options[0].textContent = zh ? '自动判断' : 'Automatic';
+    $('workflowPriority').options[1].textContent = zh ? '重要任务，执行前必须评审' : 'Critical · require review before execution';
     form.elements.notes.required = !manual;
     form.querySelector('button[type=submit]').textContent = manual ? t('btnSubmit') :
       $('workflowMode').selectedOptions[0].textContent;
@@ -1325,20 +1424,48 @@
       : (zh ? '将调用模型、修改选定项目并运行验收命令。' : 'Starts agents, changes the selected project and runs checks.');
   }
   $('workflowMode').onchange = updateWorkflowForm;
+  $('workflowProject').onchange = () => {
+    $('workflowPriority').value = 'normal';
+    updateWorkflowForm();
+  };
   $('newTaskBtn').onclick = () => {
     if (state?.read_only_client) return;
     const zh = i18n.getLang() === 'zh';
     const projects = state?.workflow_projects || [];
+    $('taskSourceLabel').textContent = zh ? '任务来源' : 'Source';
+    $('taskSource').options[0].textContent = zh ? '手动填写' : 'Write a task';
+    $('taskSource').options[2].textContent = zh ? '飞书任务' : 'Feishu task';
+    $('taskSource').value = '';
+    resetSource();
+    const eligible = (state?.tasks || []).filter(t => t.workflow && t.workflow.state !== 'stopped');
+    $('dependencyPicker').open = false;
+    $('dependencyPicker').hidden = !eligible.length;
+    $('dependencyList').replaceChildren(...eligible.map(t => {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = t.task_id;
+      label.append(input, `${t.project} · ${t.title} · ${t.task_id} · ${workflowLabel(t.workflow)}`);
+      return label;
+    }));
+    dependencySummary();
     $('workflowModeLabel').textContent = zh ? '提交方式' : 'Submission';
     $('workflowOptions').hidden = !projects.length;
     const modes = zh ? ['仅登记任务', '仅生成计划', '规划并执行'] : ['Record only', 'Plan only', 'Plan and run'];
     Array.from($('workflowMode').options).forEach((o, i) => { o.textContent = modes[i]; });
-    $('workflowMode').value = 'manual';
-    $('workflowProject').replaceChildren(...projects.map(p => new Option(p, p)));
+    $('workflowPriority').value = 'normal';
+    $('workflowMode').value = projects.length ? 'run' : 'manual';
+    const options = projects.map(p => new Option(p, p));
+    if (projects.length > 1) options.unshift(new Option(zh ? '请选择执行项目' : 'Choose a project', ''));
+    $('workflowProject').replaceChildren(...options);
     $('taskSubmitError').hidden = true;
     updateWorkflowForm();
     $('newTaskDialog').showModal();
   };
+  $('newTaskDialog').addEventListener('close', () => {
+    if ($('taskSource').value) $('newTaskForm').reset();
+    resetSource();
+  });
   document.querySelectorAll('[data-close-modal]').forEach(btn => { btn.onclick = () => btn.closest('dialog').close(); });
 
   $('newTaskForm').onsubmit = async e => {
@@ -1353,12 +1480,19 @@
       const mode = $('workflowMode').value;
       if (mode !== 'manual') {
         const fields = { title: fd.get('title'), brief: fd.get('notes'), project: $('workflowProject').value, mode };
+        if (!$('workflowPriorityGroup').hidden) fields.priority = $('workflowPriority').value;
+        if ($('taskSource').value) {
+          if (!loadedSource) throw new Error(i18n.getLang() === 'zh' ? '请先预览外部任务。' : 'Preview the external task first.');
+          fields.source = loadedSource;
+        }
+        fields.depends_on = dependencies();
         const signature = JSON.stringify(fields);
         if (form.lastSubmission !== signature) {
           form.requestId = crypto.randomUUID();
           form.lastSubmission = signature;
         }
-        await postWorkflow('/api/workflows', { ...fields, request_id: form.requestId });
+        const result = await postWorkflow('/api/workflows', { ...fields, request_id: form.requestId });
+        showToast(result.task_id);
         form.lastSubmission = null;
       } else {
         if (state?.is_demo) await api('/api/demo/toggle', { method: 'POST', body: JSON.stringify({ enabled: false }) });

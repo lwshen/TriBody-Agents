@@ -23,6 +23,7 @@ from .task_activity import ActivityObserver
 from .telemetry import health, settings_patch
 from .store import TriBodyStore, utc_now
 from .workflows import Workflows
+from .workflow_sources import assigned, preview
 
 
 def discover_lan_ips() -> list[str]:
@@ -70,6 +71,7 @@ class TriBodyApp:
         read_only_lan: bool = False,
         workflow_projects: Path | None = None,
         resume_workflows: Path | None = None,
+        workflow_workers: int = 2,
     ) -> None:
         self.data_dir = data_dir
         self.store = TriBodyStore(data_dir)
@@ -82,14 +84,20 @@ class TriBodyApp:
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.read_only_lan = read_only_lan
-        if workflow_projects and resume_workflows:
-            raise ValueError("Choose one workflow queue")
         if (workflow_projects or resume_workflows) and (demo_mode or (listen_host not in ("localhost", "127.0.0.1", "::1") and not read_only_lan)):
             raise ValueError("Workflows require live mode and loopback or read-only LAN")
-        if resume_workflows:
-            workflow_projects = resume_workflows / "projects.json"
-        self.workflows = Workflows(self.store, workflow_projects, resume_from=resume_workflows,
-                                   port=listen_port) if workflow_projects else None
+        self.workflows = None
+        if workflow_projects:
+            self.workflows = Workflows(self.store, workflow_projects, port=listen_port, workers=workflow_workers)
+            if resume_workflows:
+                try:
+                    self.workflows.attach(resume_workflows)
+                except Exception:
+                    self.workflows.close()
+                    raise
+        elif resume_workflows:
+            self.workflows = Workflows(self.store, resume_workflows / "projects.json",
+                                       resume_from=resume_workflows, port=listen_port, workers=workflow_workers)
 
         self.monitor = AntigravityMonitor(data_dir)
         self._settings_lock = threading.Lock()
@@ -154,7 +162,13 @@ class TriBodyApp:
                         row.update(title=original["title"], track=original["track"])
                 snap["tasks"] = rows + list(originals.values())
                 if local:
+                    snap["workflow_workers"] = self.workflows.workers
+                    snap["workflow_sources"] = {kind: dict(rule, **self.workflows.sync_status.get(kind, {}))
+                                                for kind, rule in self.workflows.sources.items()}
                     snap["workflow_controls"] = not self.workflows.failure
+                    snap["workflow_legacy"] = self.workflows.legacy is not None
+                    snap["smart_projects"] = [name for name, spec in self.workflows.projects.items()
+                                              if spec.get("smart_routing") and not self.workflows.resume_only]
                     snap["workflow_projects"] = [] if self.workflows.resume_only else list(self.workflows.projects)
         snap["orbit"] = project_orbit(snap)
         return snap
@@ -323,17 +337,26 @@ def make_handler(app: TriBodyApp) -> type[BaseHTTPRequestHandler]:
 
             body = self._read_json_body()
             try:
-                if path in ("/api/workflows", "/api/workflows/control"):
+                if path in ("/api/workflows", "/api/workflows/control", "/api/workflows/source"):
                     if (not app.workflows or app.demo_mode or not self._local_settings()
                             or self.headers.get_content_type() != "application/json"
                             or self.headers.get("X-TriBody-Workflow") != "1"):
                         self._send_json({"error": "workflow_access_denied"}, HTTPStatus.FORBIDDEN)
                         return
-                    if path == "/api/workflows":
+                    if path != "/api/workflows/control":
                         if app.workflows.resume_only:
                             self._send_json({"error": "resume_only"}, HTTPStatus.FORBIDDEN)
                             return
-                        if set(body) != {"project", "title", "brief", "mode", "request_id"}:
+                        if path == "/api/workflows/source":
+                            if set(body) == {"kind"}:
+                                data = {"items": assigned(body["kind"])}
+                            elif set(body) == {"kind", "reference"}:
+                                data = preview(body["kind"], body["reference"])
+                            else:
+                                raise ValueError("Invalid source query")
+                            self._send_json(data, HTTPStatus.OK)
+                            return
+                        if set(body) - {"priority", "depends_on", "source"} != {"project", "title", "brief", "mode", "request_id"}:
                             raise ValueError("Invalid submission fields")
                         task_id = app.workflows.submit(**body)
                     else:
@@ -495,6 +518,7 @@ def run_server(
     read_only_lan: bool = False,
     workflow_projects: Path | None = None,
     resume_workflows: Path | None = None,
+    workflow_workers: int = 2,
 ) -> None:
     _configure_console_utf8()
     resolved = resolve_data_dir(data_dir)
@@ -506,6 +530,7 @@ def run_server(
         read_only_lan=read_only_lan,
         workflow_projects=workflow_projects,
         resume_workflows=resume_workflows,
+        workflow_workers=workflow_workers,
     )
     server = ThreadingHTTPServer((host, port), make_handler(app))
     if app.workflows:

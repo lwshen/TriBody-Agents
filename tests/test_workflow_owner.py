@@ -90,6 +90,27 @@ class OwnerWakeTests(unittest.TestCase):
         self.assertFalse(self.q._notify_one())
         self.assertEqual(self.current()["count"], 0)
 
+    def test_combined_queue_routes_legacy_wake_and_claim_to_original_owner(self):
+        legacy = self.store.data_dir
+        self.q.close()
+        (legacy / "projects.json").write_bytes(self.projects.read_bytes())
+        app = TriBodyApp(legacy.parent / "primary", workflow_projects=self.projects,
+                         resume_workflows=legacy, listen_port=9123)
+        self.q = app.workflows
+        self.assertIsNone(self.q.owner)
+        self.assertEqual(self.q.legacy.owner, THREAD)
+        self.report("check_permission")
+        ticket = self.current()["revision"]
+        self.assertTrue(self.q.legacy._notify_one())
+        self.assertIn("--port 9123 wait-owner " + self.task, self.call.call_args.args[0][-1])
+        answer = self.q.claim_owner(self.task, RUN, ticket)
+        self.assertEqual(answer["purpose"], "check_permission")
+        self.assertIsNone(answer["scope"])
+        self.report("permission", "still blocked")
+        self.assertFalse(self.q.run_one())
+        self.assertFalse(self.q.jobs)
+        self.call.assert_called_once()
+
     def test_cancel_during_notification_does_not_put_request_back(self):
         self.report("check_permission")
         revision = self.current()["revision"]

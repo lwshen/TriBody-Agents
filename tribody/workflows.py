@@ -1,4 +1,4 @@
-"""Single-writer, opt-in workflow queue. Only explicit submissions enter this queue."""
+"""Single-writer queues with dependency checks and workspace-exclusive dispatch."""
 from __future__ import annotations
 
 import copy
@@ -14,12 +14,15 @@ import uuid
 from pathlib import Path
 
 from .config import _atomic_write_json
-from .routing import evaluate_routing
+from .routing import evaluate_routing, reserve_advisor_gate
 from .store import TriBodyStore, utc_now
 from .verify import snapshot_hash
+from .workflow_sources import read_rules, request_key, source_id, sync_assigned
 from .workflow_owner import needs_owner, notify_owner, owner_thread
 from .workflow_recovery import ensure_frontend, evidence_receipt, execution_policy
-from .workflow_runner import AgentFailure, check_work, hub_for, load_projects, run_agent
+from .workflow_policy import advisor_prompt, arbitrate, install_plan, retry_read, route
+from .workflow_runner import (AgentFailure, HubUnavailable, TemporaryFailure, check_work,
+                              load_projects, run_advisor, run_agent)
 
 LOG = logging.getLogger(__name__)
 OWNER_STATES = ("owner_wait", "owner_active")
@@ -174,7 +177,11 @@ def _rework(job, feedback, limit):
     job["steps"].append("修复验收发现的问题，核对原需求，避免引入回归。")
     job.update(stage="execute", checks={})
     if job["rework_count"] == 3:
-        _block(job, "两轮返工后仍未通过，请提供 Opus 仲裁意见", "advisor")
+        if job.get("smart"):
+            arbitrate(job)
+            _note(job, "两轮返工未通过，等待 Opus 仲裁")
+        else:
+            _block(job, "两轮返工后仍未通过，请提供 Opus 仲裁意见", "advisor")
     else:
         _note(job, f"准备返工 R{job['rework_count']}")
 
@@ -184,7 +191,16 @@ def advance(job, reply, limit):
     stage = job["stage"]
     status = reply.get("status")
     job.update(state="queued", reason="")
-    if status == "blocked":
+    if stage == "advise":
+        if status == "blocked":
+            _block(job, _summary(reply), "advisor")
+        elif status == "advised":
+            job.setdefault("advice", []).append(dict(gate=job["consult"]["gate"],
+                                                       model=reply["model"], summary=_summary(reply)))
+            job.update(stage="execute", advisor_reviewed=True)
+        else:
+            raise ValueError("Expected an advisory opinion")
+    elif status == "blocked":
         _block(job, _summary(reply))
         job["blocker"] = _blocker_spec(reply.get("blocker"))
     elif stage == "plan" and status == "planned":
@@ -194,6 +210,8 @@ def advance(job, reply, limit):
         ):
             raise ValueError("Invalid plan")
         job.update(steps=steps, stage="execute")
+        if job.get("smart"):
+            install_plan(job, reply)
         if job["mode"] == "plan":
             _block(job, "计划已生成，等待确认执行", "planned")
     elif stage == "execute" and status == "completed":
@@ -223,10 +241,20 @@ def advance(job, reply, limit):
 
 class Workflows:
     def __init__(self, store: TriBodyStore, projects: Path, *, resume_from: Path | None = None,
-                 port: int = 8765):
+                 port: int = 8765, workers: int = 2):
+        if type(workers) is not int or not 1 <= workers <= 8:
+            raise ValueError("Expected 1–8 workflow workers")
+        self.workers = workers
+        self.threads = []
+        self.scheduler = self
+        self.preparing = set()
         self.store = store
         self.projects = load_projects(projects)
+        self.legacy: Workflows | None = None
         self.resume_only = resume_from is not None
+        self.sources = {} if self.resume_only else read_rules(store.data_dir / "workflow-sources.json", self.projects)
+        self.sync_status = {}
+        self.poller = None
         self.directory = (resume_from or store.data_dir) / "workflows"
         if self.resume_only and not (self.directory / "queue.json").is_file():
             raise ValueError("Existing workflow queue required")
@@ -272,8 +300,13 @@ class Workflows:
                         raise ValueError("Invalid execution policy")
             for job in list(self.jobs.values()):
                 if job["state"] == "running":
+                    paused = job.pop("pause", False)
                     job["pause"] = False
-                    _block(job, "服务中断，先核对原进程和已有成果，再确认是否重试", "interrupted")
+                    if (not paused and job["stage"] in ("plan", "review")
+                            and retry_read(job, "服务中断，只读步骤等待恢复")):
+                        _note(job, job["reason"])
+                    else:
+                        _block(job, "服务中断，先核对原进程和已有成果，再确认是否重试", "interrupted")
                     self._save(job)
                 elif job["state"] in OWNER_STATES and not _approved(job, self.links.get(job["task_id"]), "owner"):
                     _block(job, "主会话申请已变化，请核对原操作和范围", "interrupted")
@@ -298,6 +331,68 @@ class Workflows:
         except Exception:
             self.guard.close()
             raise
+
+    def attach(self, runtime: Path):
+        """Mount an existing queue before starting the single dispatch thread."""
+        if self.thread or self.resume_only or self.legacy or runtime.resolve() == self.directory.parent.resolve():
+            raise ValueError("Expected a distinct legacy runtime and a stopped primary queue")
+        legacy = Workflows(self.store, runtime / "projects.json", resume_from=runtime, port=self.port)
+        try:
+            if self.jobs.keys() & legacy.jobs.keys():
+                raise ValueError("Duplicate workflow ID across queues")
+            linked = [link["task_id"] for q in (self, legacy) for link in q.links.values()]
+            if len(set(linked)) != len(linked):
+                raise ValueError("Duplicate linked task across queues")
+            # One lock for scheduling and controls. Each runtime retains its own
+            # writer lock, project digests, receipts, permissions and owner.
+            legacy.lock = self.lock
+            legacy.scheduler = self
+            self.legacy = legacy
+        except Exception:
+            legacy.close()
+            raise
+
+    def _queues(self):
+        return (self.legacy, self) if self.legacy else (self,)
+
+    def _lookup(self, task_id):
+        for queue in self.scheduler._queues():
+            if task_id in queue.jobs:
+                return queue.jobs[task_id]
+        return None
+
+    def _dependencies(self, job):
+        waiting = []
+        for task_id in job.get("depends_on", []):
+            parent = self._lookup(task_id)
+            if (parent and parent["state"] == parent["stage"] == "done"
+                    and parent.get("checks", {}).get("verdict") == "PASS"):
+                continue
+            waiting.append({"task_id": task_id, "state": parent["state"] if parent else "missing"})
+        return waiting
+
+    def _busy(self, job):
+        """Called under the shared lock, including during legacy owner handoff."""
+        project = job["project"]
+        workspace = self.projects.get(project, {}).get("workspace")
+        if not workspace:
+            return False  # _try_claim reports the invalid profile
+        path = Path(workspace)
+        for q in self.scheduler._queues():
+            for active in q.jobs.values():
+                if active["task_id"] == job["task_id"] and active["task_id"] not in q.preparing:
+                    continue
+                if (active["state"] not in ("running", "owner_active")
+                        and not (active["state"] == "interrupted" and active["stage"] in ("execute", "verify"))
+                        and active.get("work", {}).get("outcome") != "active"
+                        and active["task_id"] not in q.preparing):
+                    continue
+                name = active["project"]
+                other = q.projects.get(name, {}).get("workspace")
+                if (name == project or not other or path.is_relative_to(other)
+                        or Path(other).is_relative_to(path)):
+                    return True
+        return False
 
     def _write(self, job):
         updated = {**self.jobs, job["task_id"]: job}
@@ -355,12 +450,16 @@ class Workflows:
                 raise ValueError("调度器已停止")
             if not isinstance(task_id, str):
                 raise ValueError("Invalid task")
+            if self.legacy and task_id in self.legacy.jobs:
+                return self.legacy.claim_owner(task_id, run_id, revision)
             job = copy.deepcopy(self.jobs[task_id])
             if revision is not None and (not revision or job.get("revision") != revision or not needs_owner(job)
                                          or job.get("owner_wake", {}).get("target") != self.owner):
                 raise ValueError("本次唤醒已失效或已接单，停止处理")
             link = self.links.get(task_id)
             blocker = _blocker(job, link)
+            if self._busy(job) or self._dependencies(job):
+                return {"ready": False}
             if run_id and run_id == job["run_id"] and _needs_work(job):
                 work = job.get("work", {})
                 outcome = work.get("outcome")
@@ -407,7 +506,8 @@ class Workflows:
             return dict(ready=True, task_id=task_id, run_id=run_id, revision=job["revision"],
                         step=len(job["completed"]) + 1, scope=blocker["scope"], request=blocker["request"])
 
-    def submit(self, project, title, brief, mode, request_id):
+    def submit(self, project, title, brief, mode, request_id, priority="normal",
+               depends_on=None, source=None):
         if self.resume_only:
             raise ValueError("This queue only accepts existing workflows")
         if self.failure or self.stop_event.is_set():
@@ -420,18 +520,45 @@ class Workflows:
             raise ValueError("Invalid request_id")
         if not title.strip() or len(title) > 160 or not brief.strip() or len(brief.encode()) > 24000:
             raise ValueError("Expected title (1–160) and brief (1–24000 bytes)")
+        if priority not in ("normal", "critical"):
+            raise ValueError("Invalid priority")
         fields = dict(project=project, title=title.strip(), brief=brief.strip(), mode=mode)
+        if priority == "critical":
+            fields["priority"] = priority
+        depends_on = [] if depends_on is None else depends_on
+        if (not isinstance(depends_on, list) or len(depends_on) > 32
+                or not all(isinstance(k, str) and re.fullmatch(r"WF-[A-F0-9]{12}", k) for k in depends_on)
+                or len(set(depends_on)) != len(depends_on)):
+            raise ValueError("前置任务必须为不重复的工作流编号，最多 32 项")
+        if depends_on:
+            fields["depends_on"] = sorted(depends_on)
+        if source is not None:
+            source = source_id(source)
+            request_id = request_key(project, source)
+            fields["source"] = source
         with self.lock:
-            for old in self.jobs.values():
-                if old["request_id"] == request_id:
-                    if not all(old[k] == v for k, v in fields.items()):
-                        raise ValueError("Request ID already used for another submission")
-                    return old["task_id"]
+            # Immutable edges to existing workflows only: cycles cannot be submitted.
+            if any(self._lookup(k) is None for k in depends_on):
+                raise ValueError("找不到前置工作流，请检查编号和已接入的队列")
+            matches = [job for q in self._queues() for job in q.jobs.values()
+                       if job.get("request_id") == request_id]
+            if matches:
+                old = matches[0]
+                if (len(matches) != 1 or old["profile"] != self.projects[project]["digest"]
+                        or old.get("priority", "normal") != priority
+                        or old.get("depends_on", []) != sorted(depends_on) or old.get("source") != source
+                        or not all(old.get(k) == v for k, v in fields.items())):
+                    if source:
+                        raise ValueError("该外部任务已导入，原工作流为 " + old["task_id"])
+                    raise ValueError("Request ID already used for another submission")
+                return old["task_id"]
             task_id = "WF-" + uuid.uuid4().hex[:12].upper()
             job = dict(**fields, task_id=task_id, request_id=request_id, created_at=utc_now(),
                        profile=self.projects[project]["digest"], state="queued", stage="plan",
                        rework_count=0, steps=[], completed=[], events=[], pause=False, checks={},
                        reason="", feedback="", guidance="", result="", provider="", run_id="")
+            if self.projects[project].get("smart_routing"):
+                job["smart"] = True
             _note(job, "已提交，等待规划")
             self._save(job)
             return task_id
@@ -497,6 +624,9 @@ class Workflows:
         if not isinstance(task_id, str) or not isinstance(guidance, str) or len(guidance) > 1500:
             raise ValueError("Invalid task or guidance")
         with self.lock:
+            if self.legacy and task_id in self.legacy.jobs:
+                return self.legacy.control(task_id, action, guidance, revision=revision, response=response,
+                                           request=request, outcome=outcome, artifact=artifact)
             job = copy.deepcopy(self.jobs[task_id])
             state = job["state"]
             if revision is not None and revision != job.get("revision", job["run_id"]):
@@ -564,6 +694,9 @@ class Workflows:
                     raise ValueError("请先核对阻塞原因，并填写处理结果或顾问意见")
                 if state == "advisor":
                     job["advisor_reviewed"] = True
+                    if job["stage"] == "advise":
+                        job["stage"] = "execute"
+                job.pop("retry", None)
                 if guidance.strip():
                     label = {"resolved": "已处理，重新核对", "clarify": "补充说明", "login": "登录复查",
                              "evidence": "核对已有结果，不授予额外权限"}.get(response, "处理意见")
@@ -594,6 +727,12 @@ class Workflows:
                     workflow["linked_task"] = link["task_id"]
                 if local:
                     workflow["revision"] = job.get("revision", job["run_id"])
+                    if job.get("depends_on"):
+                        workflow["depends_on"] = job["depends_on"]
+                        workflow["waiting_for"] = self._dependencies(job)
+                    for key in ("route", "routes", "advice", "retry", "priority", "hub_fallback", "source"):
+                        if key in job:
+                            workflow[key] = job[key]
                     if self.owner:
                         wake = job.get("owner_wake", {})
                         workflow["wake"] = dict(status=wake.get("status", "enabled"),
@@ -626,19 +765,36 @@ class Workflows:
                     "blocked" if state not in ("queued", "running") else
                     "review" if stage in ("verify", "review") else "in_progress")
                 display_stage = "plan" if state == "planned" else "review" if stage == "verify" else stage
+                owner = "executor" if display_stage == "execute" else "hub"
+                if display_stage == "advise":
+                    owner, display_stage = "advisor", "review"
+                elif display_stage == "execute" and len(job.get("routes", [])) > count and job["routes"][count] == "read":
+                    owner = "hub"
                 row.update(workflow=workflow, status=status, stage=display_stage,
-                           owner="executor" if display_stage == "execute" else "hub", track="workflow",
+                           owner=owner, track="workflow",
                            receipt_verified=state == "done", notes="", progress=100 if state == "done" else 0)
                 rows.append(row)
+            if self.legacy:
+                rows.extend(self.legacy.snapshot(local))
+                rows.sort(key=lambda row: row["created_at"], reverse=True)
             return rows
 
     def _prepare_one(self):
         with self.lock:
-            job = next((j for j in self.jobs.values() if j.get("work", {}).get("outcome") == "preparing"), None)
+            job = next((j for j in self.jobs.values() if j.get("work", {}).get("outcome") == "preparing"
+                        and not self._busy(j) and not self._dependencies(j)), None)
             if not job or self.stop_event.is_set():
                 return False
             task_id, version = job["task_id"], job["revision"]
             frontend = execution_policy(job, self.links.get(task_id)).get("frontend")
+            self.preparing.add(task_id)
+        try:
+            return self._prepare(job, frontend, task_id, version)
+        finally:
+            with self.lock:
+                self.preparing.discard(task_id)
+
+    def _prepare(self, job, frontend, task_id, version):
         try:
             if self.projects.get(job["project"], {}).get("digest") != job["profile"]:
                 raise ValueError("项目配置已变化，请先恢复原配置")
@@ -657,82 +813,136 @@ class Workflows:
 
     def _claim(self):
         with self.lock:
-            if self.stop_event.is_set() or any(j["state"] == "running" for j in self.jobs.values()):
+            queues = self._queues()
+            if any(q.stop_event.is_set() or q.failure for q in queues):
                 return None
-            for saved in self.jobs.values():
-                if saved["state"] not in ("queued", "quota"):
+            if sum(j["state"] == "running" for q in queues for j in q.jobs.values()) >= self.workers:
+                return None
+            candidates = [(q, j) for q in queues for j in q.jobs.values() if j["state"] in ("queued", "quota")]
+            occupied = set()
+            for queue, saved in sorted(candidates, key=lambda item: item[1]["created_at"]):
+                project = (queue, saved["project"])
+                if project in occupied or queue._dependencies(saved):
                     continue
-                job = copy.deepcopy(saved)
-                spec = self.projects.get(job["project"])
-                if not spec or spec["digest"] != job["profile"]:
-                    _block(job, "项目配置不匹配，请恢复原配置后继续")
-                    self._save(job)
+                if queue._busy(saved):
+                    occupied.add(project)
                     continue
-                cfg = self.store.get_config()
-                quotas = self.store.get_quotas()
-                routing = evaluate_routing(quotas, [], cfg, project=job["project"])
-                if routing["must_consult"] and not job.get("advisor_reviewed"):
-                    _block(job, "重要项目，请先提供顾问意见", "advisor")
-                    self._save(job)
-                    continue
-                stage = job["stage"]
-                if stage != "verify" and routing["tier"] == "executor_recovery":
-                    if job["state"] != "quota":
-                        _block(job, "执行额度不足，等待恢复", "quota")
-                        self._save(job)
-                    continue
-                if job["state"] == "quota" and quotas["executor"].get("remaining_pct") is None:
-                    continue
-                provider = {"verify": "local", "execute": "codex"}.get(stage) or hub_for(spec, routing)
-                proof = job.pop("review_proof", None)
-                policy = execution_policy(job, self.links.get(job["task_id"]))
-                if proof or policy.get("evidence_file"):
-                    try:
-                        if not proof:
-                            raise ValueError("需要主会话先执行当前步骤，收到本轮运行记录后再复核")
-                        if proof != evidence_receipt(job, spec, policy, proof["artifact"]):
-                            raise ValueError("排队期间证据或校验条件已变化，请重新核对")
-                    except ValueError as exc:
-                        _block(job, str(exc))
-                        job["blocker"] = {"kind": "evidence", "hint": str(exc)}
-                        self._save(job)
-                        continue
-                deliver = job.pop("pending_approval", False)
-                if deliver:
-                    if not _approved(job, self.links.get(job["task_id"]), "worker"):
-                        _block(job, "授权范围或运行编号已变化，请核对后重新申请", "interrupted")
-                        self._save(job)
-                        continue
-                    job.pop("blocker", None)
-                    job["guidance"] = ""
-                    _note(job, "已自动恢复当前步骤，本次授权仅用于这一轮")
-                job.update(state="running", reason="", provider=provider, run_id="RUN-" + uuid.uuid4().hex[:12])
-                if job.pop("owner_returned", False) or deliver:
-                    job["approval"]["resumed_run"] = job["run_id"]
-                _note(job, f"{stage} · {provider} · {job['run_id']}")
-                self._save(job)
-                claimed = copy.deepcopy(job)
-                if deliver:
-                    # Ephemeral input to this single call. Never store it as guidance.
-                    claimed["step_approval"] = job["approval"]["scope"]
-                return claimed
+                claimed = queue._try_claim(saved)
+                if claimed:
+                    return queue, claimed
         return None
 
+    def _try_claim(self, saved):
+        if saved.get("retry", {}).get("at", 0) > time.time():
+            return None
+        job = copy.deepcopy(saved)
+        spec = self.projects.get(job["project"])
+        if not spec or spec["digest"] != job["profile"]:
+            _block(job, "项目配置不匹配，请恢复原配置后继续")
+            self._save(job)
+            return None
+        cfg = self.store.get_config()
+        quotas = self.store.get_quotas()
+        routing = evaluate_routing(quotas, [], cfg, priority=job.get("priority", "normal"), project=job["project"])
+        stage = job["stage"]
+        smart = job.get("smart") and spec.get("smart_routing")
+        if (job.get("smart") or stage == "advise") and not smart:
+            _block(job, "项目未启用智能调度")
+            self._save(job)
+            return None
+        if routing["must_consult"] and not job.get("advisor_reviewed"):
+            if smart and stage in ("plan", "advise"):
+                job["critical"] = True
+            else:
+                _block(job, "重要项目，请先提供顾问意见", "advisor")
+                self._save(job)
+                return None
+        provider, category = route(job, spec, routing)
+        uses_executor = provider == "codex" if smart else stage != "verify"
+        if uses_executor and routing["tier"] == "executor_recovery":
+            if job["state"] != "quota":
+                _block(job, "执行额度不足，等待恢复", "quota")
+                self._save(job)
+            return None
+        if job["state"] == "quota" and uses_executor and quotas["executor"].get("remaining_pct") is None:
+            return None
+        if smart:
+            job["route"] = category
+        proof = job.pop("review_proof", None)
+        policy = execution_policy(job, self.links.get(job["task_id"]))
+        if proof or policy.get("evidence_file"):
+            try:
+                if not proof:
+                    raise ValueError("需要主会话先执行当前步骤，收到本轮运行记录后再复核")
+                if proof != evidence_receipt(job, spec, policy, proof["artifact"]):
+                    raise ValueError("排队期间证据或校验条件已变化，请重新核对")
+            except ValueError as exc:
+                _block(job, str(exc))
+                job["blocker"] = {"kind": "evidence", "hint": str(exc)}
+                self._save(job)
+                return None
+        deliver = job.pop("pending_approval", False)
+        if deliver:
+            if not _approved(job, self.links.get(job["task_id"]), "worker"):
+                _block(job, "授权范围或运行编号已变化，请核对后重新申请", "interrupted")
+                self._save(job)
+                return None
+            job.pop("blocker", None)
+            job["guidance"] = ""
+            _note(job, "已自动恢复当前步骤，本次授权仅用于这一轮")
+        job.update(state="running", reason="", provider=provider, run_id="RUN-" + uuid.uuid4().hex[:12])
+        if job.pop("owner_returned", False) or deliver:
+            job["approval"]["resumed_run"] = job["run_id"]
+        _note(job, f"{stage} · {provider} · {category} · {job['run_id']}")
+        self._save(job)
+        claimed = copy.deepcopy(job)
+        if job.get("depends_on"):
+            claimed["prerequisites"] = []
+            for parent_id in job["depends_on"]:
+                parent = self._lookup(parent_id)
+                item = {"task_id": parent_id, "verified": True}
+                if parent["profile"] == job["profile"] and parent["project"] == job["project"]:
+                    item["summary"] = parent.get("result", "")[:400]
+                claimed["prerequisites"].append(item)
+        if deliver:
+            # Ephemeral input to this single call. Never store it as guidance.
+            claimed["step_approval"] = job["approval"]["scope"]
+        return claimed
+
     def run_one(self):
-        if self._prepare_one():
-            return True
-        job = self._claim()
-        if not job:
+        for queue in self._queues():
+            if queue._prepare_one():
+                return True
+        claimed = self._claim()
+        if not claimed:
             return False
+        queue, job = claimed
+        return queue._execute(job)
+
+    def _consult(self, job, spec):
+        prompt = advisor_prompt(job)
+        gate = job["consult"]["gate"]
+        with self.lock:
+            decision = reserve_advisor_gate(self.store, job["run_id"], gate,
+                                            reason=job["task_id"], override=bool(job.get("critical")))
+        if not decision["allowed"]:
+            raise AgentFailure("顾问关口暂不可用，请提供人工评审意见")
+        self.store.record_dispatch("hub", "advisor", f"{job['run_id']} · {gate}", task_id=job["task_id"])
+        return run_advisor(prompt, spec["timeout"])
+
+    def _execute(self, job):
         task_id, stage = job["task_id"], job["stage"]
         spec = self.projects[job["project"]]
+        dispatched = stage == "execute" and job.get("route") != "read"
         try:
             if Path(spec["workspace"]).resolve(strict=True) != Path(spec["workspace"]):
-                raise ValueError("Workspace changed")
+                raise AgentFailure("工作目录变化，请检查项目配置")
             if stage == "verify":
                 reply = check_work(job, spec, self.directory)
+            elif stage == "advise":
+                reply = self._consult(job, spec)
             else:
-                if stage == "execute":
+                if dispatched:
                     self.store.record_dispatch("hub", "executor", f"{job['run_id']} · {stage}", task_id=task_id)
                 reply = run_agent(job["provider"], copy.deepcopy(job), spec)
             if stage == "review" and snapshot_hash(Path(spec["workspace"]))[0] != job["checks"]["hash"]:
@@ -740,32 +950,59 @@ class Workflows:
                 _block(job, "工作区在验收期间发生变化，请核对后重新验证")
             else:
                 limit = int(self.store.get_config()["routing"]["rework_stop_limit"])
-                advance(job, reply, max(0, min(3, limit)))
+                # A malformed response must not partially advance a job before a retry.
+                updated = copy.deepcopy(job)
+                advance(updated, reply, max(0, min(3, limit)))
+                job = updated
                 _note(job, f"{stage} · {reply.get('status') or reply.get('verdict')}")
+            job.pop("retry", None)
+        except (TemporaryFailure, subprocess.TimeoutExpired, ValueError) as exc:
+            timeout = isinstance(exc, subprocess.TimeoutExpired)
+            reason = "步骤超时" if timeout else str(exc) if isinstance(exc, TemporaryFailure) else (
+                f"{job['provider']} · {stage} 响应或配置无效")
+            if retry_read(job, reason):
+                _note(job, job["reason"])
+            else:
+                job.pop("retry", None)
+                if stage == "advise":
+                    _block(job, reason + "，请提供人工评审意见", "advisor")
+                elif timeout or (stage == "execute" and isinstance(exc, TemporaryFailure)):
+                    _block(job, reason + "，请先核对已有成果及子进程", "interrupted")
+                else:
+                    _block(job, reason + "，请核对后重试")
         except AgentFailure as exc:
-            _block(job, str(exc))
-        except ValueError as exc:
-            _block(job, f"{job['provider']} · {stage} 响应或配置无效（{type(exc).__name__}），请核对后重试")
-        except subprocess.TimeoutExpired:
-            _block(job, "步骤超时，请先核对已有成果及子进程", "interrupted")
+            job.pop("retry", None)
+            if (isinstance(exc, HubUnavailable) and job.get("smart") and spec.get("hub", "auto") == "auto"
+                    and job["provider"] == "agy" and job.get("route") in ("read", "plan", "review")
+                    and not job.get("step_approval") and not job.get("hub_fallback")):
+                job.update(state="queued", hub_fallback="codex", reason=str(exc) + "，本任务切换到 Codex 中枢")
+                _note(job, job["reason"])
+            else:
+                _block(job, str(exc), "advisor" if stage == "advise" else "blocked")
         except Exception as exc:
             # CLI output may contain confidential data. Never mirror it in telemetry.
-            _block(job, f"步骤未确认完成（{type(exc).__name__}），请检查 CLI、响应格式及执行环境")
+            job.pop("retry", None)
+            _block(job, f"步骤未确认完成（{type(exc).__name__}），请检查 CLI、响应格式及执行环境",
+                   "advisor" if stage == "advise" else "blocked")
         job.pop("step_approval", None)
+        job.pop("prerequisites", None)
         with self.lock:
             if self.jobs[task_id]["pause"] and job["state"] == "queued":
                 job["events"] = self.jobs[task_id]["events"] + job["events"][-1:]
                 _block(job, "步骤结束，已暂停", "paused")
             job["pause"] = False
             self._save(job)
-        if stage in ("execute", "verify"):
+        if stage == "advise" and job["stage"] == "execute":
+            self.store.record_dispatch("advisor", "hub", job["run_id"] + " · advised",
+                                       kind="receipt", status="advised", task_id=task_id)
+        if dispatched or stage == "verify":
             outcome = job["checks"].get("verdict") or job["state"]
             self.store.record_dispatch("executor", "hub", f"{job['run_id']} · {stage} · {outcome}",
                                        kind="receipt", status=job["state"], task_id=task_id,
                                        receipt_hash=job["checks"].get("hash"))
         return True
 
-    def start(self):
+    def _start_notifications(self):
         def notifications():
             try:
                 while not self.stop_event.is_set():
@@ -781,23 +1018,55 @@ class Workflows:
             self.notifier = threading.Thread(target=notifications, name="tribody-owner", daemon=True)
             self.notifier.start()
 
+    def _poll_sources(self):
+        while not self.stop_event.is_set() and not self.failure:
+            for kind, rule in self.sources.items():
+                if self.stop_event.is_set() or self.failure:
+                    return
+                try:
+                    result = sync_assigned(self, kind, rule)
+                except (ValueError, OSError) as exc:
+                    result = {"error": type(exc).__name__}
+                with self.lock:
+                    self.sync_status[kind] = {"at": utc_now(), **result}
+            self.stop_event.wait(300)
+
+    def start(self):
+        if self.threads:
+            raise RuntimeError("Workflow scheduler already started")
+        if self.sources:
+            self.poller = threading.Thread(target=self._poll_sources, name="tribody-sources", daemon=True)
+            self.poller.start()
+        for queue in self._queues():
+            queue._start_notifications()
+
         def loop():
             try:
-                while not self.stop_event.is_set():
+                while not self.stop_event.is_set() and not self.failure:
+                    if self.legacy and self.legacy.failure:
+                        self.failure = self.legacy.failure
+                        break
                     if not self.run_one():
                         self.stop_event.wait(2)
             except Exception as exc:
                 # Fail closed on persistence failures. Never replay a possibly executed step.
                 self.failure = type(exc).__name__
                 LOG.error("Workflow worker stopped (%s). Check queue storage and restart.", self.failure)
-        self.thread = threading.Thread(target=loop, name="tribody-workflows", daemon=True)
-        self.thread.start()
+        self.threads = [threading.Thread(target=loop, name=f"tribody-workflows-{i}", daemon=True)
+                        for i in range(self.workers)]
+        self.thread = self.threads[0]
+        for worker in self.threads:
+            worker.start()
 
     def close(self):
         self.stop_event.set()
         self.wake_event.set()
         if self.notifier:
             self.notifier.join()
-        if self.thread:
-            self.thread.join()
+        if self.poller:
+            self.poller.join()
+        for worker in self.threads:
+            worker.join()
+        if self.legacy:
+            self.legacy.close()
         self.guard.close()

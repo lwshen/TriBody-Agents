@@ -24,6 +24,7 @@ from .routing import evaluate_routing, reserve_advisor_gate
 from .server import run_server
 from .store import TriBodyStore
 from .verify import create_receipt, verify_receipt
+from .workflow_runner import load_projects
 
 
 def _configure(args: argparse.Namespace) -> int:
@@ -69,20 +70,40 @@ def _configure(args: argparse.Namespace) -> int:
 
 def workflow_request(args, port: int) -> int:
     """Use the local server as the sole writer, even for CLI submissions."""
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=35)
     try:
-        if args.action == "submit":
+        action = "submit" if args.cmd == "task" else args.action
+        if action in ("inbox", "import"):
+            query = {"kind": args.source}
+            if action == "import":
+                query["reference"] = args.reference
+            connection.request("POST", "/api/workflows/source", json.dumps(query).encode(),
+                               {"Content-Type": "application/json", "X-TriBody-Workflow": "1"})
+            response = connection.getresponse()
+            data = json.loads(response.read())
+            if response.status != 200 or action == "inbox" or args.mode == "preview":
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+                return int(response.status != 200)
+            if not args.project:
+                raise ValueError("External submissions require --project")
             path = "/api/workflows"
-            body = dict(project=args.project, title=args.title, brief=args.prompt_file.read_text(encoding="utf-8"),
-                        mode=args.mode, request_id=args.request_id or uuid.uuid4().hex)
-        elif args.action in ("pause", "resume"):
+            body = dict(project=args.project, title=data["title"], brief=data["brief"] or data["title"],
+                        mode=args.mode, priority=args.priority, source=data["source"],
+                        depends_on=args.depends_on, request_id=uuid.uuid4().hex)
+        elif action == "submit":
+            path = "/api/workflows"
+            brief = (args.notes or args.title) if args.cmd == "task" else args.prompt_file.read_text(encoding="utf-8")
+            body = dict(project=args.project, title=args.title, brief=brief,
+                        mode=args.mode, priority=args.priority, depends_on=args.depends_on,
+                        request_id=args.request_id or uuid.uuid4().hex)
+        elif action in ("pause", "resume"):
             path = "/api/workflows/control"
-            body = dict(task_id=args.task_id, action=args.action, guidance=args.guidance, revision=args.revision)
-        elif args.action == "report":
+            body = dict(task_id=args.task_id, action=action, guidance=args.guidance, revision=args.revision)
+        elif action == "report":
             path = "/api/workflows/control"
             body = dict(task_id=args.task_id, action="report", revision=args.revision, guidance=args.guidance,
                         outcome=args.outcome, artifact=args.artifact)
-        elif args.action == "wait-owner":
+        elif action == "wait-owner":
             path = "/api/workflows/control"
             body = dict(task_id=args.task_id, action="claim-owner", run_id=args.run_id, revision=args.revision)
             deadline = time.monotonic() + args.timeout
@@ -98,7 +119,7 @@ def workflow_request(args, port: int) -> int:
                                {"Content-Type": "application/json", "X-TriBody-Workflow": "1"})
             response = connection.getresponse()
             result = response.read().decode()
-            if args.action != "wait-owner" or response.status != 202 or json.loads(result).get("ready"):
+            if action != "wait-owner" or response.status != 202 or json.loads(result).get("ready"):
                 print(result)
                 return int(response.status != 202)
             remaining = deadline - time.monotonic()
@@ -140,18 +161,28 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--demo", action="store_true", help="Start in synthetic Demo mode")
     p_serve.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 for iPad / LAN supervision")
     p_serve.add_argument("--read-only-lan", action="store_true", help="Make non-localhost LAN viewers read-only")
-    workflows = p_serve.add_mutually_exclusive_group()
+    workflows = p_serve.add_argument_group("workflows")
+    workflows.add_argument("--workflow-workers", type=int, choices=range(1, 9), default=2)
     workflows.add_argument("--workflow-projects", type=Path, help="Opt into real workflows with a trusted local project map")
-    workflows.add_argument("--resume-workflows", type=Path, help="Attach an existing runtime directory for control only, without new submissions")
+    workflows.add_argument("--resume-workflows", type=Path, help="Attach existing jobs alongside the optional new submission queue")
 
     workflow = sub.add_parser("workflow", help="Submit or control a workflow on the local Cockpit")
     workflow.add_argument("--port", type=int)
     actions = workflow.add_subparsers(dest="action", required=True)
+    inbox = actions.add_parser("inbox", help="List assigned open Jira or Feishu tasks")
+    inbox.add_argument("source", choices=("jira", "feishu"))
+    imported = actions.add_parser("import", help="Preview an issue or explicitly submit it")
+    imported.add_argument("source", choices=("jira", "feishu"))
+    imported.add_argument("reference")
+    imported.add_argument("--project")
+    imported.add_argument("--mode", default="preview", choices=("preview", "plan", "run"))
+    imported.add_argument("--priority", default="normal", choices=("normal", "critical"))
     submit = actions.add_parser("submit")
     submit.add_argument("--project", required=True)
     submit.add_argument("--title", required=True)
     submit.add_argument("--prompt-file", required=True, type=Path)
-    submit.add_argument("--mode", required=True, choices=("plan", "run"))
+    submit.add_argument("--mode", default="run", choices=("plan", "run"))
+    submit.add_argument("--priority", default="normal", choices=("normal", "critical"))
     submit.add_argument("--request-id", help="Stable idempotency key for retries")
     actions.add_parser("status").add_argument("task_id", nargs="?")
     for action in ("pause", "resume"):
@@ -193,11 +224,19 @@ def main(argv: list[str] | None = None) -> int:
     pt_new = task_sub.add_parser("create")
     pt_new.add_argument("title")
     pt_new.add_argument("--owner", choices=("hub", "executor", "advisor"), default="hub")
-    pt_new.add_argument("--project", default="default")
+    pt_new.add_argument("--project")
+    pt_new.add_argument("--mode", choices=("manual", "plan", "run"),
+                        help="Defaults to run with workflow-projects.json, otherwise manual")
+    pt_new.add_argument("--priority", default="normal", choices=("normal", "critical"))
+    pt_new.add_argument("--request-id", help="Stable workflow idempotency key for retries")
+    pt_new.add_argument("--port", type=int, help="Local workflow service port")
     pt_new.add_argument("--track", default="track2")
     pt_new.add_argument("--stage", choices=("intake", "plan", "execute", "review", "done"), default="execute")
     pt_new.add_argument("--progress", type=int, default=None)
     pt_new.add_argument("--notes", default="")
+    for command in (imported, submit, pt_new):
+        command.add_argument("--depends-on", action="append", default=[], metavar="WF-ID",
+                             help="Wait for this verified workflow (repeat for multiple dependencies)")
     pt_upd = task_sub.add_parser("update")
     pt_upd.add_argument("task_id")
     pt_upd.add_argument("--status", choices=("in_progress", "review", "done", "blocked"), default=None)
@@ -321,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             read_only_lan=args.read_only_lan,
             workflow_projects=args.workflow_projects,
             resume_workflows=args.resume_workflows,
+            workflow_workers=args.workflow_workers,
         )
         return 0
 
@@ -355,10 +395,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "task":
         if args.task_cmd == "create":
+            profiles = data_dir / "workflow-projects.json"
+            args.mode = args.mode or ("run" if profiles.is_file() else "manual")
+            if args.mode == "manual" and args.depends_on:
+                parser.error("--depends-on requires a workflow")
+            if args.mode != "manual":
+                if args.project is None:
+                    try:
+                        projects = load_projects(profiles)
+                    except (OSError, ValueError, TypeError) as exc:
+                        parser.error(f"Cannot determine workflow project: {exc}")
+                    if len(projects) != 1:
+                        parser.error("Choose a registered project with --project")
+                    args.project = next(iter(projects))
+                return workflow_request(args, args.port or int(store.get_config()["server"]["port"]))
             out = store.create_task(
                 title=args.title,
                 owner=args.owner,
-                project=args.project,
+                project=args.project or "default",
                 track=args.track,
                 stage=args.stage,
                 progress=args.progress,
