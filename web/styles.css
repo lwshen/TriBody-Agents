@@ -1875,6 +1875,9 @@ dialog h2 {
   margin: 0 0 12px;
   font-size: 16px;
 }
+dialog label[hidden] {
+  display: none;
+}
 dialog label {
   display: block;
   font-size: 12px;
@@ -1896,6 +1899,45 @@ dialog textarea {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 14px;
+}
+#dependencyPicker {
+  margin: 10px 0;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+#dependencyPicker summary {
+  cursor: pointer;
+}
+#dependencyList {
+  max-height: 145px;
+  overflow: auto;
+}
+#dependencyList label {
+  display: flex;
+  gap: 7px;
+  align-items: baseline;
+  margin: 9px 0;
+  overflow-wrap: anywhere;
+}
+#dependencyList input {
+  width: auto;
+  flex: none;
+}
+.source-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.source-row input {
+  min-width: 0;
+  margin: 0;
+}
+.source-row button {
+  flex: none;
+  font-size: 12px;
+}
+#sourceStatus {
+  overflow-wrap: anywhere;
 }
 #workflowWarning {
   margin: 4px 0 12px;

@@ -130,6 +130,8 @@ Running multiple AI models side by side usually creates two headaches: burning s
 
 ## Manual Quickstart & Details
 
+With [background workflows](docs/WORKFLOWS.md) enabled, new Cockpit tasks default to **Plan and run**. One scheduler can process new submissions and an existing queue. A per-user macOS LaunchAgent supports login startup and automatic restart. Set `smart_routing` in a trusted project profile for step-level routing, automatic Opus consultation and bounded retries of planning and review. New workflows can depend on verified predecessors, run concurrently across independent workspaces and import Jira or Feishu tasks after preview. Scheduled intake is opt-in. Historical task records remain passive.
+
 Use the **one-line setup prompts** above to have your agent check your plans and configure TriBody for you—or launch manually below.
 
 ---

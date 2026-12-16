@@ -21,7 +21,7 @@
     if (w.stage === 'execute' && w.count < w.total) {
       return id + ' · ' + (zh ? `第 ${w.count + 1} 步，共 ${w.total} 步` : `Step ${w.count + 1} of ${w.total}`);
     }
-    const stage = { plan: ['规划', 'Planning'], verify: ['验证', 'Testing'], review: ['复核', 'Review'] }[w.stage];
+    const stage = { advise: ['Opus 评审', 'Opus review'], plan: ['规划', 'Planning'], verify: ['验证', 'Testing'], review: ['复核', 'Review'] }[w.stage];
     return stage ? id + ' · ' + stage[zh ? 0 : 1] : id;
   }
 
