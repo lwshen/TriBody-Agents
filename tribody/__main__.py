@@ -14,6 +14,7 @@ from .config import (
     load_config, resolve_data_dir, update_config,
 )
 from .probe import probe_environment, recommend_executor_profile
+from .quota_collectors import QuotaCollector, save_claude_snapshot
 from .executor import dispatch_to_executor
 from .routing import evaluate_routing, reserve_advisor_gate
 from .server import run_server
@@ -145,6 +146,9 @@ def main(argv: list[str] | None = None) -> int:
     p_col.add_argument("--enable", action="store_true", help="Explicitly opt in for this invocation even if disabled in config.json")
     p_col.add_argument("--sessions-dir", default=None, help="Override sessions directory (default: $CODEX_HOME/sessions or ~/.codex/sessions)")
 
+    sub.add_parser("collect-quotas", help="Refresh opted-in provider quota sources once (no inference)")
+    sub.add_parser("capture-claude-quota", help="Read Claude statusline stdin and save quota fields only")
+
     p_sess = sub.add_parser("session", help="Register or update an active session satellite")
     p_sess.add_argument("session_id")
     p_sess.add_argument("--role", choices=("hub", "executor", "advisor"), required=True)
@@ -191,6 +195,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     store = TriBodyStore(data_dir)
+
+    if args.cmd == "collect-quotas":
+        print(json.dumps(QuotaCollector(store).collect(), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "capture-claude-quota":
+        try:
+            if store.get_config().get('collectors', {}).get('quotas', {}).get('enabled'):
+                save_claude_snapshot(data_dir, json.load(sys.stdin))
+        except (ValueError, OSError, TypeError, AttributeError):
+            pass
+        return 0
 
     if args.cmd == "serve":
         cfg = load_config(data_dir)

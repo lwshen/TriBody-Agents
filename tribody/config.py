@@ -85,6 +85,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "routing": {
+        "hub_fallback_role": "advisor",
         "executor_profile": "astra63",
         "hub_thin_threshold_pct": 30.0,
         "executor_recovery_threshold_pct": 20.0,
@@ -102,6 +103,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         }
     },
     "collectors": {
+        "quotas": {
+            "enabled": False,
+            "interval_seconds": 300,
+            "codex": True,
+            "antigravity": True,
+            "antigravity_group": "Gemini Models",
+            "claude": True,
+        },
         "antigravity": {"enabled": False},
         "codex_sessions": {
             "enabled": False,
@@ -110,6 +119,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         }
     },
     "advisor_gates": {
+        "budget_enabled": True,
         "window_seconds": 18000,
         "normal_limit": 3,
         "unknown_quota_limit": 2,

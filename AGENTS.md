@@ -2,10 +2,15 @@
 
 TriBody is a three-body multi-agent orchestration cockpit and 3D orbital telemetry visualizer.
 
+## Local Workflow
+
+If present, read `data/AGENTS.local.md` and `data/state.md` before working. These gitignored files contain the user's confirmed workflow and the shared task handoff. Preserve them across tool switches. An already completed interview does not need to be repeated for ordinary work.
+
 ## Three-step onboarding
 
 For a one-line setup request, follow [the guide](docs/AGENT_START.md) and
 [short interview](docs/WORKFLOW_INTERVIEW.md). Never request a longer prompt.
+Confirm preferences before writing personal rules or replacing an existing configuration.
 
 1. Run `python3 -m tribody probe --json` before writing. Never infer a plan from file presence.
 2. Ask once for Gemini and Codex tiers (Plus/Pro). Keep approval defaults.
