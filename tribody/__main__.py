@@ -96,6 +96,8 @@ def workflow_request(args, port: int) -> int:
             body = dict(project=args.project, title=args.title, brief=brief,
                         mode=args.mode, priority=args.priority, depends_on=args.depends_on,
                         request_id=args.request_id or uuid.uuid4().hex)
+            if getattr(args, "worktree_group", None) is not None:
+                body["worktree_group"] = args.worktree_group
         elif action in ("pause", "resume"):
             path = "/api/workflows/control"
             body = dict(task_id=args.task_id, action=action, guidance=args.guidance, revision=args.revision)
@@ -184,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     submit.add_argument("--mode", default="run", choices=("plan", "run"))
     submit.add_argument("--priority", default="normal", choices=("normal", "critical"))
     submit.add_argument("--request-id", help="Stable idempotency key for retries")
+    submit.add_argument("--worktree-group", help="Shared checkout group across distinct repositories")
     actions.add_parser("status").add_argument("task_id", nargs="?")
     for action in ("pause", "resume"):
         command = actions.add_parser(action)

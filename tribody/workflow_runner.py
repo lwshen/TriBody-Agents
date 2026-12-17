@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from .verify import DEFAULT_ALLOWED_PREFIXES, create_receipt, verify_receipt
+from .worktrees import validate_profile
 
 
 class AgentFailure(Exception):
@@ -99,6 +100,7 @@ def load_projects(path: Path) -> dict:
         if spec.get("hub", "auto") not in ("auto", "agy", "codex"):
             raise ValueError(f"{name}: unknown hub")
         spec["workspace"] = str(folder.resolve())
+        validate_profile(spec)
         spec["timeout"] = int(spec.get("timeout", 1800))
         if not 1 <= spec["timeout"] <= 86400:
             raise ValueError(f"{name}: invalid timeout")
@@ -127,6 +129,9 @@ def prompt_for(job: dict) -> str:
                   '{"status":"rework","summary":"失败依据和具体修复目标"}。',
     }
     context = {k: job[k] for k in ("task_id", "title", "brief", "steps", "completed", "feedback", "guidance")}
+    if job.get("worktree"):
+        context["worktree"] = {k: job["worktree"][k] for k in ("branch", "base_commit")}
+        instructions[stage] += "当前目录是本需求的独立 Git 工作树。仅在此目录操作，不切换分支，不修改主检出或其他工作树。"
     if job.get("prerequisites"):
         context["prerequisites"] = job["prerequisites"]
     if job.get("source") or job.get("prerequisites"):

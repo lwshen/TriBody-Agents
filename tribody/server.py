@@ -170,6 +170,8 @@ class TriBodyApp:
                     snap["smart_projects"] = [name for name, spec in self.workflows.projects.items()
                                               if spec.get("smart_routing") and not self.workflows.resume_only]
                     snap["workflow_projects"] = [] if self.workflows.resume_only else list(self.workflows.projects)
+                    snap["worktree_projects"] = [name for name in snap["workflow_projects"]
+                                                 if "worktree" in self.workflows.projects[name]]
         snap["orbit"] = project_orbit(snap)
         return snap
 
@@ -356,7 +358,7 @@ def make_handler(app: TriBodyApp) -> type[BaseHTTPRequestHandler]:
                                 raise ValueError("Invalid source query")
                             self._send_json(data, HTTPStatus.OK)
                             return
-                        if set(body) - {"priority", "depends_on", "source"} != {"project", "title", "brief", "mode", "request_id"}:
+                        if set(body) - {"priority", "depends_on", "source", "worktree_group"} != {"project", "title", "brief", "mode", "request_id"}:
                             raise ValueError("Invalid submission fields")
                         task_id = app.workflows.submit(**body)
                     else:
