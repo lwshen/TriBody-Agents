@@ -516,6 +516,7 @@
     return `<section class="activity-section">
       <h3>${esc(workflowLabel(w))}${w.total ? ` · ${w.count}/${w.total} ${zh ? '步骤完成' : 'steps completed'}` : ''}</h3>
       ${w.source ? `<p class="activity-help">${esc(w.source.kind)} · ${esc(w.source.id)}</p>` : ''}
+      ${w.worktree ? `<p class="activity-help" style="overflow-wrap:anywhere">${zh ? '独立工作树' : 'Worktree'} · ${esc(w.worktree.branch)}<br>${esc(w.worktree.path)}</p>` : ''}
       ${w.depends_on ? `<p class="activity-help">${zh ? '前置任务' : 'Prerequisites'} · ${w.depends_on.map(id => {
         const dep = state.tasks.find(x => x.task_id === id);
         const pending = w.waiting_for?.find(x => x.task_id === id);

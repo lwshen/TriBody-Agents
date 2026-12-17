@@ -17,6 +17,7 @@ from .config import _atomic_write_json
 from .routing import evaluate_routing, reserve_advisor_gate
 from .store import TriBodyStore, utc_now
 from .verify import snapshot_hash
+from . import worktrees
 from .workflow_sources import read_rules, request_key, source_id, sync_assigned
 from .workflow_owner import needs_owner, notify_owner, owner_thread
 from .workflow_recovery import ensure_frontend, evidence_receipt, execution_policy
@@ -377,7 +378,8 @@ class Workflows:
         workspace = self.projects.get(project, {}).get("workspace")
         if not workspace:
             return False  # _try_claim reports the invalid profile
-        path = Path(workspace)
+        tree = job.get("worktree", {})
+        path = Path(tree.get("path", workspace))
         for q in self.scheduler._queues():
             for active in q.jobs.values():
                 if active["task_id"] == job["task_id"] and active["task_id"] not in q.preparing:
@@ -389,7 +391,9 @@ class Workflows:
                     continue
                 name = active["project"]
                 other = q.projects.get(name, {}).get("workspace")
-                if (name == project or not other or path.is_relative_to(other)
+                active_tree = active.get("worktree", {})
+                other = active_tree.get("path", other)
+                if ((name == project and not (tree and active_tree)) or not other or path.is_relative_to(other)
                         or Path(other).is_relative_to(path)):
                     return True
         return False
@@ -507,7 +511,7 @@ class Workflows:
                         step=len(job["completed"]) + 1, scope=blocker["scope"], request=blocker["request"])
 
     def submit(self, project, title, brief, mode, request_id, priority="normal",
-               depends_on=None, source=None):
+               depends_on=None, source=None, worktree_group=None):
         if self.resume_only:
             raise ValueError("This queue only accepts existing workflows")
         if self.failure or self.stop_event.is_set():
@@ -523,6 +527,10 @@ class Workflows:
         if priority not in ("normal", "critical"):
             raise ValueError("Invalid priority")
         fields = dict(project=project, title=title.strip(), brief=brief.strip(), mode=mode)
+        if worktree_group is not None:
+            if "worktree" not in self.projects[project]:
+                raise ValueError("Project does not support isolated worktrees")
+            fields["worktree_group"] = worktree_group
         if priority == "critical":
             fields["priority"] = priority
         depends_on = [] if depends_on is None else depends_on
@@ -545,6 +553,7 @@ class Workflows:
             if matches:
                 old = matches[0]
                 if (len(matches) != 1 or old["profile"] != self.projects[project]["digest"]
+                        or old.get("worktree_group") != worktree_group
                         or old.get("priority", "normal") != priority
                         or old.get("depends_on", []) != sorted(depends_on) or old.get("source") != source
                         or not all(old.get(k) == v for k, v in fields.items())):
@@ -553,6 +562,12 @@ class Workflows:
                     raise ValueError("Request ID already used for another submission")
                 return old["task_id"]
             task_id = "WF-" + uuid.uuid4().hex[:12].upper()
+            if "worktree" in self.projects[project]:
+                tree = worktrees.binding(self.projects[project], fields.get("worktree_group", task_id))
+                if any(j.get("worktree", {}).get("path", "").casefold() == tree["path"].casefold()
+                       for q in self._queues() for j in q.jobs.values()):
+                    raise ValueError("工作树已绑定其他任务，请使用新的需求编号")
+                fields["worktree"] = tree
             job = dict(**fields, task_id=task_id, request_id=request_id, created_at=utc_now(),
                        profile=self.projects[project]["digest"], state="queued", stage="plan",
                        rework_count=0, steps=[], completed=[], events=[], pause=False, checks={},
@@ -603,7 +618,7 @@ class Workflows:
                 raise ValueError("请说明尚未完成的操作")
             _work_update(job, outcome, guidance.strip())
         elif outcome == "ready":
-            proof = evidence_receipt(job, project, policy, artifact)
+            proof = evidence_receipt(job, worktrees.bound_spec(project, job), policy, artifact)
             job["review_proof"] = proof
             job["guidance"] = "先检查本轮实际结果，不新增权限。证据文件：" + proof["artifact"]
             if guidance.strip():
@@ -727,6 +742,8 @@ class Workflows:
                     workflow["linked_task"] = link["task_id"]
                 if local:
                     workflow["revision"] = job.get("revision", job["run_id"])
+                    if job.get("worktree"):
+                        workflow["worktree"] = {k: v for k, v in job["worktree"].items() if k != "git_dir"}
                     if job.get("depends_on"):
                         workflow["depends_on"] = job["depends_on"]
                         workflow["waiting_for"] = self._dependencies(job)
@@ -821,7 +838,7 @@ class Workflows:
             candidates = [(q, j) for q in queues for j in q.jobs.values() if j["state"] in ("queued", "quota")]
             occupied = set()
             for queue, saved in sorted(candidates, key=lambda item: item[1]["created_at"]):
-                project = (queue, saved["project"])
+                project = (queue, saved["project"], saved.get("worktree", {}).get("path"))
                 if project in occupied or queue._dependencies(saved):
                     continue
                 if queue._busy(saved):
@@ -874,7 +891,7 @@ class Workflows:
             try:
                 if not proof:
                     raise ValueError("需要主会话先执行当前步骤，收到本轮运行记录后再复核")
-                if proof != evidence_receipt(job, spec, policy, proof["artifact"]):
+                if proof != evidence_receipt(job, worktrees.bound_spec(spec, job), policy, proof["artifact"]):
                     raise ValueError("排队期间证据或校验条件已变化，请重新核对")
             except ValueError as exc:
                 _block(job, str(exc))
@@ -935,6 +952,13 @@ class Workflows:
         spec = self.projects[job["project"]]
         dispatched = stage == "execute" and job.get("route") != "read"
         try:
+            spec = worktrees.prepare(spec, job)
+            if job.get("worktree"):
+                # Persist the checkout identity before starting a long-running model.
+                with self.lock:
+                    current = self.jobs[task_id]
+                    if current.get("worktree") != job["worktree"]:
+                        self._write(dict(current, worktree=copy.deepcopy(job["worktree"])))
             if Path(spec["workspace"]).resolve(strict=True) != Path(spec["workspace"]):
                 raise AgentFailure("工作目录变化，请检查项目配置")
             if stage == "verify":
@@ -945,6 +969,8 @@ class Workflows:
                 if dispatched:
                     self.store.record_dispatch("hub", "executor", f"{job['run_id']} · {stage}", task_id=task_id)
                 reply = run_agent(job["provider"], copy.deepcopy(job), spec)
+            if job.get("worktree"):
+                worktrees.check_tree(self.projects[job["project"]], job)
             if stage == "review" and snapshot_hash(Path(spec["workspace"]))[0] != job["checks"]["hash"]:
                 job.update(state="queued", stage="verify", checks={})
                 _block(job, "工作区在验收期间发生变化，请核对后重新验证")
@@ -956,6 +982,8 @@ class Workflows:
                 job = updated
                 _note(job, f"{stage} · {reply.get('status') or reply.get('verdict')}")
             job.pop("retry", None)
+        except worktrees.WorktreeError as exc:
+            _block(job, str(exc))
         except (TemporaryFailure, subprocess.TimeoutExpired, ValueError) as exc:
             timeout = isinstance(exc, subprocess.TimeoutExpired)
             reason = "步骤超时" if timeout else str(exc) if isinstance(exc, TemporaryFailure) else (
